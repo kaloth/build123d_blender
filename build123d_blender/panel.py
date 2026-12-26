@@ -33,7 +33,7 @@ import traceback
 import bpy
 
 from . import functions, parameters
-from .runner import PartMesh, describe_error, execute_script, find_parts, get_stamp
+from .runner import PartMesh, describe_error, execute_script, find_parts, get_stamp, write_values
 from .worker import Worker
 
 IDLE_SECONDS = 0.5  # how often to check for changed files
@@ -296,6 +296,35 @@ def list_parameters():
         State.values = parameters.get_adjusted(bpy.context.scene.build123d_blender)
 
 
+def save_adjustments():
+    """Write the adjusted parameters into the script's file. Returns how many there were.
+
+    Raises OSError, SyntaxError or ValueError if this can't be done.
+    """
+    scene = bpy.context.scene
+    settings = scene.build123d_blender
+    path = settings.path
+    if State.listed != parameters_source():
+        list_parameters()
+    values = parameters.get_adjusted(settings)
+    if not values:
+        return 0
+    old_stamp = get_stamp(path)
+    with open(path, "rb") as f:
+        source = write_values(f.read(), values)
+    with open(path, "wb") as f:
+        f.write(source)
+    if path == State.path and values == State.values and old_stamp == State.stamps.get(path):
+        # The script would make the same parts as before, so there is no need to run it again.
+        shown = scene.get(built_string) == describe_build(values)
+        State.stamps[path] = get_stamp(path)
+        State.values = {}
+        if shown:
+            scene[built_string] = describe_build({})
+    list_parameters()
+    return len(values)
+
+
 def check_parameters_source():
     """List the parameters again if the script has been saved, or a different one chosen."""
     source = parameters_source()
@@ -435,6 +464,25 @@ class BUILD123D_OT_cancel(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class BUILD123D_OT_save_parameters(bpy.types.Operator):
+    """Write the adjusted values into the script's file, replacing the values there.
+Undo doesn't change the file back"""
+    bl_idname = "build123d.save_parameters"
+    bl_label = "Save to Script"
+    bl_options = {"INTERNAL", "UNDO"}
+
+    def execute(self, context):
+        name = os.path.basename(context.scene.build123d_blender.path)
+        try:
+            count = save_adjustments()
+        except (OSError, SyntaxError, ValueError) as error:
+            self.report({"ERROR"}, f"Could not save to {name}: {error}")
+            return {"CANCELLED"}
+        self.report({"INFO"}, f"Saved {count} value{'' if count == 1 else 's'} to {name}")
+        redraw()
+        return {"FINISHED"}
+
+
 class BUILD123D_PT_panel(bpy.types.Panel):
     bl_label = "build123d"
     bl_idname = "BUILD123D_PT_panel"
@@ -470,7 +518,8 @@ class BUILD123D_PT_panel(bpy.types.Panel):
         parameters.draw(layout, settings, State.notice)
 
 
-classes = (*parameters.classes, Build123dSettings, BUILD123D_OT_run, BUILD123D_OT_cancel, BUILD123D_PT_panel)
+classes = (*parameters.classes, Build123dSettings, BUILD123D_OT_run, BUILD123D_OT_cancel, BUILD123D_OT_save_parameters,
+           BUILD123D_PT_panel)
 
 
 def register():

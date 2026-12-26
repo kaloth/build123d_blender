@@ -30,7 +30,7 @@ Parts in global variables are shown, named after the variable. If any parts have
 
 The panel lists the numbers, on/off values and text that the script gives to its global variables, such as `width = 40` above. Change one and the script runs again with the new value.
 
-- The script's file isn't changed. Adjusted values are saved in the .blend file, and the arrow beside each one goes back to the script's value.
+- Adjusted values are saved in the .blend file, and the arrow beside each one goes back to the script's value. The script's file isn't changed unless you press <b>Save to Script</b>, which writes the adjusted values into it. (If the script is open in an editor, reload it there afterwards.)
 - If you edit an adjusted value in the script then the script's new value is used. Other adjustments are kept.
 - Headings like `# ---- Lid ----` split the list into sections. A comment on the same line as a value is shown when you hover over the icon beside it.
 - Values calculated from others (`depth = width / 2`) aren't listed, but follow the values they use. Variables that are set more than once, or that start with an underscore, aren't listed either.

@@ -235,6 +235,38 @@ def adjust_values(tree, values):
     ReplaceNodes(replacements).visit(tree)
 
 
+def write_values(source, values):
+    """Return a script's source with some of its values changed, leaving everything else as it was.
+
+    source is the contents of the file. values has the same form as in execute_script().
+    Raises SyntaxError or ValueError if this can't be done.
+    """
+    encoding, _ = tokenize.detect_encoding(io.BytesIO(source).readline)
+    text = source.decode(encoding)
+    lines = text.encode("utf8").splitlines(keepends=True)  # (ast counts columns in UTF-8 bytes)
+    changes = []
+    for name, node, _ in find_literals(ast.parse(text)):
+        if name in values and repr(literal_value(node)) == values[name][0]:
+            changes.append((node, values[name][1]))
+    if len(changes) != len(values):
+        raise ValueError("The script has changed")
+    for node, value in sorted(changes, key=lambda change: (change[0].lineno, change[0].col_offset), reverse=True):
+        first, last = node.lineno - 1, node.end_lineno - 1
+        before, after = lines[first][:node.col_offset], lines[last][node.end_col_offset:]
+        old_length = node.end_col_offset - node.col_offset
+        if value.startswith("'") and '"' not in value and "\\" not in value:
+            value = f'"{value[1:-1]}"'  # (more usual than the single quotes that repr() gives)
+        value = value.encode("utf8")
+        if first == last and (gap := re.match(rb" {2,}(?=#)", after)):  # keep comments lined up
+            after = b" " * max(2, len(gap[0]) + old_length - len(value)) + after[gap.end():]
+        lines[first:last + 1] = [before + value + after]
+    text = b"".join(lines).decode("utf8")
+    new_values = {name: repr(literal_value(node)) for name, node, _ in find_literals(ast.parse(text))}
+    if any(new_values.get(name) != value for name, (_, value) in values.items()):
+        raise ValueError("The values could not be written")
+    return text.encode(encoding)
+
+
 def execute_script(path, local_stamps, values={}):
     """Run a script and return its global variables.
 

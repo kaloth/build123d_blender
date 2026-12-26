@@ -17,7 +17,8 @@
 
 """The list of a script's parameters in the panel, and the controls that adjust them.
 
-Adjusted values are kept in the .blend file. The script itself is never changed.
+Adjusted values are kept in the .blend file. The script itself only changes if the user
+presses Save to Script.
 """
 
 import ast
@@ -163,9 +164,10 @@ def draw(layout, settings, notice):
     if not settings.script or settings.listed_script != settings.script or not settings.parameters:
         return
     layout.separator()
-    row = layout.row()
-    row.label(text="Parameters")
+    layout.label(text="Parameters")
     if any(item.is_adjusted for item in settings.parameters):
+        row = layout.row(align=True)
+        row.operator("build123d.save_parameters", icon="FILE_TICK")
         row.operator("build123d.reset_parameter", text="Reset All", icon="LOOP_BACK").name = ""
     if notice:
         layout.label(text=notice, icon="INFO")
