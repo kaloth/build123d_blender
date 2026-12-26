@@ -19,22 +19,29 @@
 
 Scripts normally run in a background process, so that Blender can still be used.
 Scripts that import Blender modules have to run inside Blender instead.
+
+The panel also lists the script's parameters (see parameters.py). Adjusting one runs the
+script again with the new value.
 """
 
 import contextlib
+import json
 import os
 import time
 import traceback
 
 import bpy
 
-from . import functions
+from . import functions, parameters
 from .runner import PartMesh, describe_error, execute_script, find_parts, get_stamp
 from .worker import Worker
 
 IDLE_SECONDS = 0.5  # how often to check for changed files
 BUSY_SECONDS = 0.1  # how often to check for results (and animate the progress ring)
+ADJUST_SECONDS = 0.2  # how often to check for adjusted parameters
+SETTLE_SECONDS = 0.4  # how long to wait after the last adjustment, as a value may still be being dragged
 script_string = "build123d_script"  # custom property: the script that an object came from
+built_string = "build123d_built"  # custom property of a scene: what its parts were made from
 
 
 class State:
@@ -52,6 +59,12 @@ class State:
     started = None  # the time that the current run started, or None if nothing is running
     sent = False  # has the current run been sent to the worker?
     result = None  # a finished result, waiting to be shown
+    values = {}  # the adjusted parameters that were last run
+    new_values = None  # adjusted parameters that haven't been run yet
+    new_values_time = 0  # when new_values last changed
+    listed = None  # the script, and its stamp, that the list of parameters was made from
+    seen = None  # the same, as of the last poll (the file might still be being written)
+    notice = ""  # about the parameters
     last_file_check = 0
     worker = None
     worker_broken = False  # the background process doesn't work here, so don't use it
@@ -66,6 +79,11 @@ def reset_state():
     State.pending = None
     State.message = ""
     State.error = ""
+    State.values = {}
+    State.new_values = None
+    State.listed = None
+    State.seen = None
+    State.notice = ""
 
 
 def stop_worker():
@@ -92,6 +110,10 @@ def start_run(path):
     # (keep watching modules we already knew about, as a mistake may be in one of them)
     State.stamps = {filename: get_stamp(filename) for filename in {path, *State.stamps}}
     State.pending = None
+    if State.listed != parameters_source():
+        list_parameters()
+    State.values = parameters.get_adjusted(bpy.context.scene.build123d_blender)
+    State.new_values = None
     State.message = ""
     State.error = ""
     State.started = time.perf_counter()
@@ -126,6 +148,11 @@ def remember_stamps(local_stamps):
         State.stamps.setdefault(filename, stamp)
 
 
+def describe_build(values):
+    """Get something that is the same if running the script again would make the same parts."""
+    return json.dumps([State.path, sorted(State.stamps.items()), sorted(values.items())])
+
+
 def show_parts(path, parts):
     """Show the parts made by a script, and delete those it no longer makes."""
     for part in parts:
@@ -137,6 +164,7 @@ def show_parts(path, parts):
     for obj in list(bpy.context.scene.objects):
         if obj not in current and functions.is_generated(obj) and obj.data.get(script_string) == path:
             bpy.data.objects.remove(obj, do_unlink=True)
+    bpy.context.scene[built_string] = describe_build(State.values)
     count = len(current)
     finish_run(f"{count} part{'' if count == 1 else 's'} in {time.perf_counter() - State.started:.1f} s"
                if count else "No parts found in the script")
@@ -150,7 +178,7 @@ def run_in_blender(path):
     for window in windows:
         window.cursor_modal_set("WAIT")
     try:
-        namespace = execute_script(path, local_stamps)
+        namespace = execute_script(path, local_stamps, State.values)
         # (if the script called add_part_to_scene() itself then only show those parts)
         show_parts(path, [] if functions.objects_added else find_parts(namespace))
     except (Exception, SystemExit):
@@ -230,7 +258,7 @@ def check_worker():
             return
     if worker.ready and State.started is not None and not State.sent and State.result is None:
         State.sent = True
-        worker.send(State.path)
+        worker.send((State.path, State.values))
 
 
 def check_for_changes():
@@ -250,6 +278,62 @@ def check_for_changes():
         return False
     start_run(State.path)
     return True
+
+
+def parameters_source():
+    settings = bpy.context.scene.build123d_blender
+    return bpy.context.scene.name_full, settings.script, get_stamp(settings.path)
+
+
+def list_parameters():
+    """Make the list of parameters match the script."""
+    State.listed = parameters_source()
+    dropped = parameters.update_list(bpy.context.scene.build123d_blender)
+    State.notice = ""
+    if dropped:
+        State.notice = f"Changed in the script: {', '.join(dropped)}"
+        # (this isn't an adjustment, so leave it to check_for_changes() to run the script)
+        State.values = parameters.get_adjusted(bpy.context.scene.build123d_blender)
+
+
+def check_parameters_source():
+    """List the parameters again if the script has been saved, or a different one chosen."""
+    source = parameters_source()
+    if source != State.listed and source == State.seen and source[2]:
+        list_parameters()
+        redraw()
+    State.seen = source
+
+
+def check_for_adjustments():
+    """Run the script again if its parameters have been adjusted (or an adjustment was undone)."""
+    settings = bpy.context.scene.build123d_blender
+    if not State.path or settings.path != State.path or settings.listed_script != settings.script:
+        return
+    values = parameters.get_adjusted(settings)
+    if values == State.values:
+        State.new_values = None
+        return
+    now = time.perf_counter()
+    if values != State.new_values:
+        State.new_values = values
+        State.new_values_time = now
+        State.notice = ""
+    if now - State.new_values_time < SETTLE_SECONDS:
+        return
+    if bpy.context.scene.get(built_string) == describe_build(values):
+        # The parts already match, e.g. after an undo or a failed run. (Running the script now would lose the redo.)
+        if State.started is not None:
+            cancel_run()
+        State.values = values
+        State.message = ""
+        State.error = ""
+        redraw()
+        return
+    if in_edit_mode() and (State.worker_broken or State.path in State.blender_only):
+        State.message = "Parameters changed: leave Edit Mode to update"
+        return
+    start_run(State.path)
 
 
 def redraw():
@@ -275,7 +359,9 @@ def update():
     now = time.perf_counter()
     if now - State.last_file_check >= IDLE_SECONDS * 0.9:
         State.last_file_check = now
+        check_parameters_source()
         check_for_changes()
+    check_for_adjustments()
     check_worker()
     show_result()
     if State.started is not None or before != (State.message, State.error, State.started):
@@ -288,12 +374,17 @@ def on_timer():
             update()
     except Exception:  # (an uncaught exception would stop the timer)
         traceback.print_exc()
-    return IDLE_SECONDS if State.started is None else BUSY_SECONDS
+    return ADJUST_SECONDS if State.started is None else BUSY_SECONDS
 
 
 @bpy.app.handlers.persistent
 def on_load(_):
     reset_state()
+
+
+@bpy.app.handlers.persistent
+def on_undo(_):
+    State.listed = None  # (the list of parameters may have gone back to an older version of the script)
 
 
 class Build123dSettings(bpy.types.PropertyGroup):
@@ -302,6 +393,10 @@ class Build123dSettings(bpy.types.PropertyGroup):
     reload_on_save: bpy.props.BoolProperty(
         name="Reload on save", description="After pressing Run, run the script again whenever it is saved",
         default=True)
+    parameters: bpy.props.CollectionProperty(type=parameters.Build123dParameter)
+    listed_script: bpy.props.StringProperty(description="The script that the parameters are from")
+    other_scripts: bpy.props.StringProperty(
+        description="The adjusted parameters of other scripts that have been used in this scene, as JSON")
 
     @property
     def path(self):
@@ -361,9 +456,8 @@ class BUILD123D_PT_panel(bpy.types.Panel):
                          factor=(seconds * 0.7) % 1, type="RING")
             row.operator("build123d.cancel", text="", icon="X")
         layout.prop(settings, "reload_on_save")
-        if not State.path or State.path != settings.path:
-            return
-        if State.error:
+        current = State.path and State.path == settings.path
+        if current and State.error:
             box = layout.box()
             box.alert = True
             width = max(20, int(context.region.width / (context.preferences.system.ui_scale or 1) / 7))
@@ -371,11 +465,12 @@ class BUILD123D_PT_panel(bpy.types.Panel):
             lines = [text[i:i + width] for i in range(0, min(len(text), width * 8), width)]
             for i, line in enumerate(lines):
                 box.label(text=line, icon="ERROR" if i == 0 else "BLANK1")
-        elif State.message:
+        elif current and State.message:
             layout.label(text=State.message, icon="INFO")
+        parameters.draw(layout, settings, State.notice)
 
 
-classes = (Build123dSettings, BUILD123D_OT_run, BUILD123D_OT_cancel, BUILD123D_PT_panel)
+classes = (*parameters.classes, Build123dSettings, BUILD123D_OT_run, BUILD123D_OT_cancel, BUILD123D_PT_panel)
 
 
 def register():
@@ -384,6 +479,8 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Scene.build123d_blender = bpy.props.PointerProperty(type=Build123dSettings)
     bpy.app.handlers.load_post.append(on_load)
+    bpy.app.handlers.undo_post.append(on_undo)
+    bpy.app.handlers.redo_post.append(on_undo)
     bpy.app.timers.register(on_timer, first_interval=IDLE_SECONDS, persistent=True)
 
 
@@ -391,6 +488,8 @@ def unregister():
     if bpy.app.timers.is_registered(on_timer):
         bpy.app.timers.unregister(on_timer)
     bpy.app.handlers.load_post.remove(on_load)
+    bpy.app.handlers.undo_post.remove(on_undo)
+    bpy.app.handlers.redo_post.remove(on_undo)
     del bpy.types.Scene.build123d_blender
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)

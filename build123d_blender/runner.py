@@ -21,15 +21,20 @@ This is used in two ways: as a module inside Blender, and as the main program of
 the background process that worker.py starts. So it must not import bpy.
 """
 
+import ast
 import io
 import linecache
+import math
 import os
 import pickle
 import queue
+import re
 import struct
 import sys
 import threading
+import tokenize
 import traceback
+from collections import Counter
 from dataclasses import dataclass
 
 
@@ -100,15 +105,150 @@ def is_inside(filename, folder):
         return False
 
 
-def execute_script(path, local_stamps):
+@dataclass
+class Parameter:
+    """A value near the top level of a script that can be adjusted without editing the script."""
+    name: str  # e.g. "length", or "offset[0]" for one of the numbers in a tuple
+    kind: str  # "NUMBER", "COUNT" (a whole number), "SWITCH" or "TEXT"
+    default: str  # the value in the script, as Python code
+    section: str  # the heading comment that it comes under, e.g. "# ---- Lid ----"
+    comment: str  # the comment on the same line
+
+
+def literal_value(node):
+    """Return the value of a number, bool or string that is written out in a script, or None."""
+    try:
+        value = ast.literal_eval(node)
+    except (ValueError, TypeError, MemoryError, RecursionError):
+        return None  # e.g. it is calculated from other values
+    if type(value) not in (bool, int, float, str) or (type(value) is float and not math.isfinite(value)):
+        return None
+    return value
+
+
+def module_level_nodes(node):
+    """Yield the nodes that can set a script's global variables."""
+    for child in ast.iter_child_nodes(node):
+        if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
+                                  ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            yield child
+            yield from module_level_nodes(child)
+
+
+def find_literals(tree):
+    """Yield (name, node, statement) for each adjustable value in a script.
+
+    Variables that are set more than once are left out, as are those starting with an underscore.
+    """
+    times_set = Counter(node.id for node in module_level_nodes(tree)
+                        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store))
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            target = statement.targets[0]
+        elif isinstance(statement, ast.AnnAssign) and statement.value:
+            target = statement.target
+        else:
+            continue
+        value = statement.value
+        values = value.elts if isinstance(value, (ast.Tuple, ast.List)) else None
+        found = []
+        if isinstance(target, ast.Name):
+            if values is None:
+                found = [(target.id, target.id, value)]
+            else:  # offset = (1, 2)
+                found = [(target.id, f"{target.id}[{i}]", node) for i, node in enumerate(values)]
+        elif isinstance(target, (ast.Tuple, ast.List)) and values and len(values) == len(target.elts):
+            # width, height = 1, 2
+            found = [(name.id, name.id, node) for name, node in zip(target.elts, values)
+                     if isinstance(name, ast.Name)]
+        for variable, name, node in found:
+            if times_set[variable] == 1 and not variable.startswith("_") and literal_value(node) is not None:
+                yield name, node, statement
+
+
+def find_comments(source):
+    """Return the comments in a script: {line number: text}, and a list of (line number, heading)."""
+    comments = {}
+    headings = []
+    for token in tokenize.tokenize(io.BytesIO(source).readline):
+        if token.type == tokenize.COMMENT:
+            line = token.start[0]
+            comments[line] = token.string.lstrip("#").strip()
+            heading = re.fullmatch(r"#+\s*[-=*#~]{2,}\s*(\w.*?)[\s\-=*#~]*", token.string)
+            if heading and token.line.lstrip().startswith("#"):
+                headings.append((line, heading[1]))
+    return comments, headings
+
+
+def find_parameters(source):
+    """Find the adjustable values in a script, without running it.
+
+    Raises SyntaxError or ValueError if the script has a mistake in it.
+    """
+    tree = ast.parse(source)
+    comments, headings = find_comments(source)
+    # Whole numbers are often sizes, as in "length = 60", so they can be adjusted to 60.5
+    # unless something says that they are used for counting.
+    counters = {node.id for call in ast.walk(tree)
+                if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "range"
+                for node in ast.walk(call) if isinstance(node, ast.Name)}
+    counting_words = {"count", "num", "number", "copies", "teeth", "sides", "rows", "columns"}
+    parameters = []
+    for name, node, statement in find_literals(tree):
+        value = literal_value(node)
+        annotation = getattr(statement, "annotation", None)
+        annotation = annotation.id if isinstance(annotation, ast.Name) else None
+        if isinstance(value, bool):
+            kind = "SWITCH"
+        elif isinstance(value, str):
+            kind = "TEXT"
+        elif isinstance(value, int) and annotation != "float" and (
+                annotation == "int" or name in counters or counting_words & set(name.lower().split("_"))):
+            kind = "COUNT"
+        else:
+            kind = "NUMBER"
+        if kind != "TEXT" and abs(value) > 1e9:
+            continue  # (too big for Blender's controls)
+        section = next((text for line, text in reversed(headings) if line < node.lineno), "")
+        parameters.append(Parameter(name, kind, repr(value), section, comments.get(node.end_lineno, "")))
+    return parameters
+
+
+class ReplaceNodes(ast.NodeTransformer):
+    def __init__(self, replacements):
+        self.replacements = replacements  # id of a node -> its new value
+
+    def visit(self, node):
+        if id(node) in self.replacements:
+            return ast.copy_location(ast.Constant(self.replacements[id(node)]), node)
+        return self.generic_visit(node)
+
+
+def adjust_values(tree, values):
+    """Change the values in a parsed script. See execute_script()."""
+    replacements = {}
+    for name, node, _ in find_literals(tree):
+        if name in values:
+            default, value = values[name]
+            if repr(literal_value(node)) == default:  # (otherwise the script has just been edited)
+                replacements[id(node)] = ast.literal_eval(value)
+    ReplaceNodes(replacements).visit(tree)
+
+
+def execute_script(path, local_stamps, values={}):
     """Run a script and return its global variables.
 
     The stamps of any modules it imports from its own folder are added to local_stamps.
+
+    values has the parameters to adjust: {name: (value in the script, value to use)}, as Python code.
+    The script's file isn't changed.
     """
     folder = os.path.dirname(path)
     linecache.checkcache()
     with open(path, "rb") as f:
-        code = compile(f.read(), path, "exec")
+        tree = ast.parse(f.read(), path)
+    adjust_values(tree, values)
+    code = compile(tree, path, "exec")
     namespace = {"__name__": "__main__", "__file__": path}
     modules_before = set(sys.modules)
     sys.path.insert(0, folder)
@@ -196,11 +336,11 @@ class BlockBlenderModules:
         return None
 
 
-def run_job(path):
+def run_job(path, values):
     """Run a script, returning a dictionary that describes what happened."""
     local_stamps = {}
     try:
-        parts = [mesh_from_part(part) for part in find_parts(execute_script(path, local_stamps))]
+        parts = [mesh_from_part(part) for part in find_parts(execute_script(path, local_stamps, values))]
         # (sent as plain tuples because this file has a different module name in Blender)
         return {"parts": [(p.label, p.color, p.position, p.verts, p.triangles) for p in parts],
                 "stamps": local_stamps}
@@ -236,7 +376,7 @@ def main():
     import build123d  # (slow, so do it once now)
     write_message(to_blender, ("ready", None))
     while True:
-        write_message(to_blender, ("result", run_job(jobs.get())))
+        write_message(to_blender, ("result", run_job(*jobs.get())))
         sys.stderr.flush()
 
 
