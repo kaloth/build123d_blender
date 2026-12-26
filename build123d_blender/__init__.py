@@ -15,10 +15,16 @@
     You should have received a copy of the GNU General Public License
     along with build123d_blender. If not, see <http://www.gnu.org/licenses/>."""
 
+from .runner import fix_typing_extensions
+fix_typing_extensions()  # (before any script imports build123d)
+# We don't import build123d here ourselves: it is slow, and if it failed then the panel
+# couldn't be shown to say so.
+
 from .functions import add_part_to_scene, delete_all_generated_objects, move_part_in_scene, set_frame_range
+from . import panel
 
 # API:
-# add_part_to_scene(part)            # adds a part to the scene (overwrites any existing with the same name)
+# add_part_to_scene(part)            # adds a part to the scene (updates any generated object with the same name)
 # add_part_to_scene(part, frame)     # adds a part to the scene (keyframes visibility to only appear in one frame)
 # delete_all_generated_objects       # deletes all the Blender objects that were added to the current scene
 # move_part_in_scene(part, frame)    # sets a transform keyframe (must exist with the same name)
@@ -26,8 +32,8 @@ from .functions import add_part_to_scene, delete_all_generated_objects, move_par
 
 
 def register():
-    pass
+    panel.register()
 
 
 def unregister():
-    pass
+    panel.unregister()
