@@ -75,6 +75,8 @@ class State:
     sent = False  # has it been sent to the worker?
     result = None  # its finished result, waiting to be shown
     last_file_check = 0
+    selected = "unknown"  # session_uid of the object that was last seen selected, or None
+    last_click = None  # identifies the last time that an object was clicked on
     worker = None
     worker_broken = False  # the background process doesn't work here, so don't use it
 
@@ -88,6 +90,7 @@ def reset_state():
     if State.running:
         cancel_run()
     State.scripts = {}
+    State.selected = "unknown"
 
 
 def stop_worker():
@@ -401,6 +404,31 @@ def check_for_adjustments(script):
     request_run(script)
 
 
+def follow_selection(settings):
+    """When an object is selected, pick the script that made it."""
+    operators = bpy.context.window_manager.operators
+    last = operators[-1] if operators else None
+    click = last.as_pointer() if last and last.bl_idname in ("VIEW3D_OT_select", "OUTLINER_OT_item_activate") else None
+    # (the object that is clicked on may be selected already)
+    clicked = click is not None and click != State.last_click
+    State.last_click = click
+    objects = bpy.context.view_layer.objects
+    obj = objects.active
+    if not obj or not obj.select_get():
+        obj = next(iter(objects.selected), None)  # e.g. after a box select
+    selected = obj.session_uid if obj else None
+    if selected == State.selected and not clicked:
+        return  # (so that a script can still be picked in the list)
+    first_time = State.selected == "unknown"
+    State.selected = selected
+    if first_time or not obj or not functions.is_generated(obj):
+        return
+    for i, script in enumerate(settings.scripts):
+        if script.uid == obj.data.get(functions.script_string) and i != settings.active:
+            settings.active = i
+            redraw()
+
+
 def redraw():
     for window in bpy.context.window_manager.windows:
         for area in window.screen.areas:
@@ -428,6 +456,7 @@ def update():
     settings = bpy.context.scene.build123d_blender
     if settings.script:
         convert_old_settings(settings)
+    follow_selection(settings)
     now = time.perf_counter()
     check_files = now - State.last_file_check >= IDLE_SECONDS * 0.9
     if check_files:

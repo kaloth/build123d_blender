@@ -30,7 +30,7 @@ Parts in global variables are shown, named after the variable. If any parts have
 
 Press + to add more scripts to the scene. Each has its own parts and parameters, and only the scripts that change are run again. They run one at a time.
 
-- Select a script in the list to see its parameters. Double-click it to rename it.
+- Select a script in the list to see its parameters, or select one of its parts in the 3D viewport. Double-click it to rename it.
 - After opening a .blend file, press <b>Run</b> or <b>Run All</b> to start watching the scripts for changes. (Opening a file never runs a script by itself.)
 - If two scripts have a part with the same name then the second one's object is called e.g. `lid (tray)`.
 - The same script can be added more than once, to show it with different parameters.
