@@ -498,10 +498,16 @@ def on_file_chosen(self, context):
     self.name = next(name for name in names if name not in others)
 
 
+# Without this, newer versions of Blender show paths that start with // in red.
+path_options = ({"PATH_SUPPORTS_BLEND_RELATIVE"}
+                if "is_path_supports_blend_relative" in bpy.types.Property.bl_rna.properties else set())
+
+
 class Build123dScript(bpy.types.PropertyGroup):
     # (name is already a property of every PropertyGroup)
     script: bpy.props.StringProperty(
-        name="File", description="The build123d script to run", subtype="FILE_PATH", update=on_file_chosen)
+        name="File", description="The build123d script to run", subtype="FILE_PATH",
+        options={"ANIMATABLE"} | path_options, update=on_file_chosen)
     uid: bpy.props.StringProperty(description="Identifies this script's parts, even if its file is moved")
     parameters: bpy.props.CollectionProperty(type=parameters.Build123dParameter)
     listed_script: bpy.props.StringProperty(description="The file that the parameters are from")
