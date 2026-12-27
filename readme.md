@@ -11,7 +11,7 @@ A Blender add-on that packages [build123d](https://build123d.readthedocs.io/en/l
 
 ## Using the panel:
 
-In the 3D viewport press N to open the sidebar, choose the <b>build123d</b> tab, pick a script and press <b>Run</b>. After that the script runs again whenever you save it, from any editor. Errors are shown in the panel.
+In the 3D viewport press N to open the sidebar, choose the <b>build123d</b> tab, press <b>Add Script</b> and pick a script. After that the script runs again whenever you save it, from any editor. Errors are shown in the panel.
 
 Scripts run in a background process, so you can keep using Blender while they do. Saving again or pressing the X stops the current run. (Scripts that import `bpy` or `build123d_blender` have to run inside Blender, so it freezes until they finish.)
 
@@ -25,6 +25,16 @@ plate = Box(width, 30, 5) - Cylinder(4, 5)
 ```
 
 Parts in global variables are shown, named after the variable. If any parts have a `label` then only those are shown. Variables starting with an underscore are ignored. If the script calls `add_part_to_scene()` itself then only those parts are shown.
+
+### Using several scripts:
+
+Press + to add more scripts to the scene. Each has its own parts and parameters, and only the scripts that change are run again. They run one at a time.
+
+- Select a script in the list to see its parameters. Double-click it to rename it.
+- After opening a .blend file, press <b>Run</b> or <b>Run All</b> to start watching the scripts for changes. (Opening a file never runs a script by itself.)
+- If two scripts have a part with the same name then the second one's object is called e.g. `lid (tray)`.
+- The same script can be added more than once, to show it with different parameters.
+- Pressing − removes a script from the list and deletes its parts from the scene. The script's file isn't deleted.
 
 ### Adjusting parameters:
 

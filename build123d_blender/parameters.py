@@ -23,7 +23,6 @@ presses Save to Script.
 
 import ast
 import itertools
-import json
 import math
 
 import bpy
@@ -93,45 +92,44 @@ for _decimals in range(2, 7):
         Build123dParameter.__annotations__[f"number_{_decimals}_{_size}"] = number_property(_decimals, _step)
 
 
-def get_adjusted(settings):
+saved_fields = ("name", "kind", "default", "value", "section", "comment")
+
+
+def get_adjusted(script):
     """Return the adjusted parameters in the form that execute_script() needs."""
-    return {p.name: (p.default, p.value) for p in settings.parameters if p.is_adjusted}
+    return {p.name: (p.default, p.value) for p in script.parameters if p.is_adjusted}
 
 
-def update_list(settings):
-    """List the parameters of the chosen script, keeping any adjustments.
+def update_list(script):
+    """List the parameters of a script in the panel, keeping any adjustments.
 
-    If a value has been edited in the script since it was adjusted then the script's value is used.
+    If a value has been edited in the file since it was adjusted then the file's value is used.
     Returns the names of the parameters that this happened to.
     """
-    path = settings.path
     try:
-        with open(path, "rb") as f:
+        with open(script.path, "rb") as f:
             found = find_parameters(f.read())
     except (OSError, SyntaxError, ValueError):
-        found = None
-    if settings.listed_script == settings.script:
-        if found is None:
-            return []  # keep the old list until the script has been fixed
-        adjusted = get_adjusted(settings)
-    else:  # a different script was chosen
-        others = json.loads(settings.other_scripts or "{}")
-        others[settings.listed_script] = get_adjusted(settings)
-        adjusted = others.pop(settings.script, {})
-        settings.other_scripts = json.dumps({script: values for script, values in others.items() if values})
-        settings.listed_script = settings.script
-    settings.parameters.clear()
+        if script.listed_script == script.script:
+            return []  # keep the old list until the file has been fixed
+        found = []
+    adjusted = get_adjusted(script)
+    if bpy.path.basename(script.listed_script) != bpy.path.basename(script.script):
+        adjusted = {}  # it is a different script (otherwise the file may just have been moved)
+    script.listed_script = script.script
+    script.parameters.clear()
     dropped = []
-    for parameter in found or []:
-        item = settings.parameters.add()
-        for field in ("name", "kind", "default", "section", "comment"):
-            setattr(item, field, getattr(parameter, field))
-        item.value = item.default
-        default, value = adjusted.pop(item.name, (item.default, item.default))
-        if default == item.default:
-            item.value = value
-        elif value != item.default:  # (not if the script now has the adjusted value)
-            dropped.append(item.name)
+    for parameter in found:
+        item = script.parameters.add()
+        default, value = adjusted.pop(parameter.name, (parameter.default, parameter.default))
+        if default != parameter.default:
+            if value != parameter.default:  # (not if the file now has the adjusted value)
+                dropped.append(parameter.name)
+            value = parameter.default
+        item.value = value
+        for field in saved_fields:
+            if field != "value":
+                setattr(item, field, getattr(parameter, field))
     return dropped + list(adjusted)
 
 
@@ -146,32 +144,34 @@ class BUILD123D_OT_reset_parameter(bpy.types.Operator):
     def description(cls, context, properties):
         if not properties.name:
             return "Go back to the values in the script"
-        item = context.scene.build123d_blender.parameters.get(properties.name)
+        script = context.scene.build123d_blender.active_script
+        item = script and script.parameters.get(properties.name)
         if not item:
             return ""
         action = "Go back to the value in the script" if item.is_adjusted else "Value in the script"
         return f"{item.comment}\n{action}: {item.default}".strip()
 
     def execute(self, context):
-        for item in context.scene.build123d_blender.parameters:
+        script = context.scene.build123d_blender.active_script
+        for item in script.parameters if script else []:
             if self.name in ("", item.name):
                 item.value = item.default
         return {"FINISHED"}
 
 
-def draw(layout, settings, notice):
+def draw(layout, script, notice):
     """Draw the controls, grouped under the headings in the script."""
-    if not settings.script or settings.listed_script != settings.script or not settings.parameters:
+    if not script.script or script.listed_script != script.script or not script.parameters:
         return
     layout.separator()
     layout.label(text="Parameters")
-    if any(item.is_adjusted for item in settings.parameters):
+    if any(item.is_adjusted for item in script.parameters):
         row = layout.row(align=True)
         row.operator("build123d.save_parameters", icon="FILE_TICK")
         row.operator("build123d.reset_parameter", text="Reset All", icon="LOOP_BACK").name = ""
     if notice:
         layout.label(text=notice, icon="INFO")
-    groups = itertools.groupby(settings.parameters, lambda item: item.section)
+    groups = itertools.groupby(script.parameters, lambda item: item.section)
     for i, (section, items) in enumerate(groups):
         items = list(items)
         body = layout

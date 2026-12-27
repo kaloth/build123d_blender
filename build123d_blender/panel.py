@@ -15,13 +15,13 @@
     You should have received a copy of the GNU General Public License
     along with build123d_blender. If not, see <http://www.gnu.org/licenses/>."""
 
-"""A sidebar panel that runs a build123d script and runs it again whenever it is saved.
+"""A sidebar panel that runs build123d scripts and runs them again whenever they are saved.
 
-Scripts normally run in a background process, so that Blender can still be used.
-Scripts that import Blender modules have to run inside Blender instead.
+A scene has a list of scripts. Each has its own parts and its own parameters (see
+parameters.py). Adjusting a parameter runs its script again with the new value.
 
-The panel also lists the script's parameters (see parameters.py). Adjusting one runs the
-script again with the new value.
+Scripts normally run in a background process, one at a time, so that Blender can still be
+used. Scripts that import Blender modules have to run inside Blender instead.
 """
 
 import contextlib
@@ -29,6 +29,7 @@ import json
 import os
 import time
 import traceback
+import uuid
 
 import bpy
 
@@ -40,50 +41,53 @@ IDLE_SECONDS = 0.5  # how often to check for changed files
 BUSY_SECONDS = 0.1  # how often to check for results (and animate the progress ring)
 ADJUST_SECONDS = 0.2  # how often to check for adjusted parameters
 SETTLE_SECONDS = 0.4  # how long to wait after the last adjustment, as a value may still be being dragged
-script_string = "build123d_script"  # custom property: the script that an object came from
-built_string = "build123d_built"  # custom property of a scene: what its parts were made from
 
 
-class State:
-    """What we know about the script being watched. Not saved in the .blend file.
+class ScriptState:
+    """What we know about one of the scripts. Not saved in the .blend file.
 
-    Watching only starts once the user has pressed Run, so opening somebody
+    A script is only watched once the user has run it, so opening somebody
     else's .blend file can never run a script by itself.
     """
 
-    path = None  # the script that was last run
-    stamps = {}  # file -> stamp, for the script and the local modules it imports
-    pending = None  # changed stamps seen in the last poll (the file might still be being written)
-    message = ""
-    error = ""
-    started = None  # the time that the current run started, or None if nothing is running
-    sent = False  # has the current run been sent to the worker?
-    result = None  # a finished result, waiting to be shown
-    values = {}  # the adjusted parameters that were last run
-    new_values = None  # adjusted parameters that haven't been run yet
-    new_values_time = 0  # when new_values last changed
-    listed = None  # the script, and its stamp, that the list of parameters was made from
-    seen = None  # the same, as of the last poll (the file might still be being written)
-    notice = ""  # about the parameters
+    def __init__(self):
+        self.path = None  # the file that was last run
+        self.stamps = {}  # file -> stamp, for the script and the local modules it imports
+        self.pending = None  # changed stamps seen in the last poll (the file might still be being written)
+        self.message = ""
+        self.error = ""
+        self.needs_blender = False  # does it have to run inside Blender?
+        self.values = {}  # the adjusted parameters that were last run
+        self.new_values = None  # adjusted parameters that haven't been run yet
+        self.new_values_time = 0  # when new_values last changed
+        self.listed = None  # the script, and its stamp, that the list of parameters was made from
+        self.seen = None  # the same, as of the last poll (the file might still be being written)
+        self.notice = ""  # about the parameters
+
+
+class State:
+    """What is going on. Not saved in the .blend file."""
+
+    scripts = {}  # uid of a script -> ScriptState
+    queue = []  # uids of the scripts that are waiting to run
+    running = None  # uid of the script that is running
+    started = 0  # when it started
+    sent = False  # has it been sent to the worker?
+    result = None  # its finished result, waiting to be shown
     last_file_check = 0
     worker = None
     worker_broken = False  # the background process doesn't work here, so don't use it
-    blender_only = set()  # scripts that have to run inside Blender
+
+
+def get_state(script):
+    return State.scripts.setdefault(script.uid, ScriptState())
 
 
 def reset_state():
-    if State.started is not None:
+    State.queue = []
+    if State.running:
         cancel_run()
-    State.path = None
-    State.stamps = {}
-    State.pending = None
-    State.message = ""
-    State.error = ""
-    State.values = {}
-    State.new_values = None
-    State.listed = None
-    State.seen = None
-    State.notice = ""
+    State.scripts = {}
 
 
 def stop_worker():
@@ -100,32 +104,53 @@ def start_worker():
         State.worker_broken = True
 
 
-def start_run(path):
-    """Start running a script, replacing any run that is in progress."""
-    if State.started is not None:
+def runs_in_blender(state):
+    return State.worker_broken or state.needs_blender
+
+
+def request_run(script):
+    """Run a script as soon as the others have finished. If it is running already then start it again."""
+    if State.running == script.uid:
         cancel_run()
-    if path != State.path:
-        State.stamps = {}
-    State.path = path
+        State.queue.insert(0, script.uid)
+    elif script.uid not in State.queue:
+        State.queue.append(script.uid)
+
+
+def run_next():
+    """Start the next script in the queue, if nothing is running."""
+    while State.queue and not State.running:
+        script = functions.get_script(State.queue.pop(0))
+        if script:  # (it may have been removed)
+            start_run(script)
+
+
+def start_run(script):
+    state = get_state(script)
+    path = script.path
+    if path != state.path:
+        state.stamps = {}
+    state.path = path
     # (keep watching modules we already knew about, as a mistake may be in one of them)
-    State.stamps = {filename: get_stamp(filename) for filename in {path, *State.stamps}}
-    State.pending = None
-    if State.listed != parameters_source():
-        list_parameters()
-    State.values = parameters.get_adjusted(bpy.context.scene.build123d_blender)
-    State.new_values = None
-    State.message = ""
-    State.error = ""
+    state.stamps = {filename: get_stamp(filename) for filename in {path, *state.stamps}}
+    state.pending = None
+    if state.listed != parameters_source(script):
+        list_parameters(script)
+    state.values = parameters.get_adjusted(script)
+    state.new_values = None
+    state.message = ""
+    state.error = ""
+    State.running = script.uid
     State.started = time.perf_counter()
     State.sent = False
-    if not State.worker and not State.worker_broken and path not in State.blender_only:
+    if not State.worker and not runs_in_blender(state):
         start_worker()
-    if State.worker_broken or path in State.blender_only:
-        run_in_blender(path)
+    if runs_in_blender(state):
+        run_in_blender(script)
 
 
 def cancel_run():
-    State.started = None
+    State.running = None
     State.result = None
     if State.sent:  # the only way to interrupt a script is to stop its process
         State.sent = False
@@ -134,61 +159,67 @@ def cancel_run():
 
 
 def finish_run(message="", error=""):
-    State.started = None
+    state = State.scripts[State.running]
+    state.message = message
+    state.error = error
+    State.running = None
     State.sent = False
     State.result = None
-    State.message = message
-    State.error = error
 
 
-def remember_stamps(local_stamps):
+def remember_stamps(state, local_stamps):
     """Watch the local modules that a script imported."""
     for filename, stamp in local_stamps.items():
         # (prefer the stamp from when the run started, in case it was saved during the run)
-        State.stamps.setdefault(filename, stamp)
+        state.stamps.setdefault(filename, stamp)
 
 
-def describe_build(values):
+def describe_build(state, values):
     """Get something that is the same if running the script again would make the same parts."""
-    return json.dumps([State.path, sorted(State.stamps.items()), sorted(values.items())])
+    return json.dumps([state.path, sorted(state.stamps.items()), sorted(values.items())])
 
 
-def show_parts(path, parts):
+def show_parts(script, parts):
     """Show the parts made by a script, and delete those it no longer makes."""
     for part in parts:
         functions.add_part_to_scene(part)
     # (the script may have deleted some of them again)
     current = [obj for obj in bpy.context.scene.objects if obj in functions.objects_added]
-    for obj in current:
-        obj.data[script_string] = path
-    for obj in list(bpy.context.scene.objects):
-        if obj not in current and functions.is_generated(obj) and obj.data.get(script_string) == path:
+    for obj in functions.get_objects(script):
+        if obj not in current:
             bpy.data.objects.remove(obj, do_unlink=True)
-    bpy.context.scene[built_string] = describe_build(State.values)
+    state = get_state(script)
+    script.built = describe_build(state, state.values)
     count = len(current)
     finish_run(f"{count} part{'' if count == 1 else 's'} in {time.perf_counter() - State.started:.1f} s"
                if count else "No parts found in the script")
 
 
-def run_in_blender(path):
+def run_in_blender(script):
     """Run a script inside Blender, which can't be used until it has finished."""
+    state = get_state(script)
+    uid = script.uid
     local_stamps = {}
-    functions.objects_added.clear()
     windows = bpy.context.window_manager.windows
     for window in windows:
         window.cursor_modal_set("WAIT")
     try:
-        namespace = execute_script(path, local_stamps, State.values)
-        # (if the script called add_part_to_scene() itself then only show those parts)
-        show_parts(path, [] if functions.objects_added else find_parts(namespace))
+        with functions.adding_parts_from(uid):
+            namespace = execute_script(state.path, local_stamps, state.values)
+            # (find it again, as the script could have done anything to Blender's data)
+            script = functions.get_script(uid)
+            if not script:
+                raise RuntimeError("The script has gone from the list")
+            # (if the script called add_part_to_scene() itself then only show those parts)
+            show_parts(script, [] if functions.objects_added else find_parts(namespace))
     except (Exception, SystemExit):
         traceback.print_exc()
-        finish_run(error=describe_error(path))
+        if State.running:  # (not if the script opened another file)
+            finish_run(error=describe_error(state.path))
     finally:
-        functions.objects_added.clear()
         for window in windows:
             window.cursor_modal_restore()
-    remember_stamps(local_stamps)
+    remember_stamps(state, local_stamps)
     push_undo()
 
 
@@ -206,29 +237,32 @@ def in_edit_mode():
 def show_result():
     """Show the result of a background run, if there is one and now is a good time."""
     result = State.result
-    path = State.path
     if result is None:
         return
+    script = functions.get_script(State.running)
+    if not script:  # it has been removed from the list
+        State.running = None
+        State.result = None
+        return
+    state = get_state(script)
     if "error" in result:
-        remember_stamps(result["stamps"])
+        remember_stamps(state, result["stamps"])
         finish_run(error=result["error"])
         return
     if in_edit_mode():
-        State.message = "Finished: leave Edit Mode to update"
+        state.message = "Finished: leave Edit Mode to update"
         return
     if result.get("needs_blender"):
-        State.blender_only.add(path)
-        run_in_blender(path)
+        state.needs_blender = True
+        run_in_blender(script)
         return
-    remember_stamps(result["stamps"])
-    functions.objects_added.clear()
+    remember_stamps(state, result["stamps"])
     try:
-        show_parts(path, [PartMesh(*part) for part in result["parts"]])
+        with functions.adding_parts_from(script.uid):
+            show_parts(script, [PartMesh(*part) for part in result["parts"]])
     except Exception as error:
         traceback.print_exc()
         finish_run(error=str(error))
-    finally:
-        functions.objects_added.clear()
     push_undo()
 
 
@@ -251,62 +285,63 @@ def check_worker():
                 print(f"build123d_blender: background process failed to start (code {value}). "
                       "Scripts will run inside Blender instead.")
                 State.worker_broken = True
-                if State.started is not None:
-                    run_in_blender(State.path)
+                script = functions.get_script(State.running)
+                State.running = None
+                if script:
+                    start_run(script)
             elif State.sent:
                 finish_run(error=f"The script crashed build123d (code {value})")
             return
-    if worker.ready and State.started is not None and not State.sent and State.result is None:
+    if worker.ready and State.running and not State.sent and State.result is None:
+        state = State.scripts[State.running]
         State.sent = True
-        worker.send((State.path, State.values))
+        worker.send((state.path, state.values))
 
 
-def check_for_changes():
-    """Run the script again if it, or a local module it uses, has been saved."""
-    settings = bpy.context.scene.build123d_blender
-    if not State.path or not settings.reload_on_save or settings.path != State.path:
-        return False
-    stamps = {filename: get_stamp(filename) for filename in State.stamps}
-    if stamps == State.stamps or stamps[State.path] is None:
-        State.pending = None
-        return False
-    if stamps != State.pending:  # wait for one more poll, in case the file is still being written
-        State.pending = stamps
-        return False
-    if in_edit_mode() and (State.worker_broken or State.path in State.blender_only):
-        State.message = "Script changed: leave Edit Mode to update"
-        return False
-    start_run(State.path)
-    return True
+def check_for_changes(script):
+    """Run a script again if it, or a local module it uses, has been saved."""
+    state = get_state(script)
+    if not bpy.context.scene.build123d_blender.reload_on_save or script.path != state.path:
+        return
+    stamps = {filename: get_stamp(filename) for filename in state.stamps}
+    if stamps == state.stamps or stamps[state.path] is None:
+        state.pending = None
+        return
+    if stamps != state.pending:  # wait for one more poll, in case the file is still being written
+        state.pending = stamps
+        return
+    if in_edit_mode() and runs_in_blender(state):
+        state.message = "Script changed: leave Edit Mode to update"
+        return
+    request_run(script)
 
 
-def parameters_source():
-    settings = bpy.context.scene.build123d_blender
-    return bpy.context.scene.name_full, settings.script, get_stamp(settings.path)
+def parameters_source(script):
+    return bpy.context.scene.name_full, script.script, get_stamp(script.path)
 
 
-def list_parameters():
+def list_parameters(script):
     """Make the list of parameters match the script."""
-    State.listed = parameters_source()
-    dropped = parameters.update_list(bpy.context.scene.build123d_blender)
-    State.notice = ""
+    state = get_state(script)
+    state.listed = parameters_source(script)
+    dropped = parameters.update_list(script)
+    state.notice = ""
     if dropped:
-        State.notice = f"Changed in the script: {', '.join(dropped)}"
+        state.notice = f"Changed in the script: {', '.join(dropped)}"
         # (this isn't an adjustment, so leave it to check_for_changes() to run the script)
-        State.values = parameters.get_adjusted(bpy.context.scene.build123d_blender)
+        state.values = parameters.get_adjusted(script)
 
 
-def save_adjustments():
+def save_adjustments(script):
     """Write the adjusted parameters into the script's file. Returns how many there were.
 
     Raises OSError, SyntaxError or ValueError if this can't be done.
     """
-    scene = bpy.context.scene
-    settings = scene.build123d_blender
-    path = settings.path
-    if State.listed != parameters_source():
-        list_parameters()
-    values = parameters.get_adjusted(settings)
+    state = get_state(script)
+    path = script.path
+    if state.listed != parameters_source(script):
+        list_parameters(script)
+    values = parameters.get_adjusted(script)
     if not values:
         return 0
     old_stamp = get_stamp(path)
@@ -314,55 +349,56 @@ def save_adjustments():
         source = write_values(f.read(), values)
     with open(path, "wb") as f:
         f.write(source)
-    if path == State.path and values == State.values and old_stamp == State.stamps.get(path):
+    if path == state.path and values == state.values and old_stamp == state.stamps.get(path):
         # The script would make the same parts as before, so there is no need to run it again.
-        shown = scene.get(built_string) == describe_build(values)
-        State.stamps[path] = get_stamp(path)
-        State.values = {}
+        shown = script.built == describe_build(state, values)
+        state.stamps[path] = get_stamp(path)
+        state.values = {}
         if shown:
-            scene[built_string] = describe_build({})
-    list_parameters()
+            script.built = describe_build(state, {})
+    list_parameters(script)
     return len(values)
 
 
-def check_parameters_source():
-    """List the parameters again if the script has been saved, or a different one chosen."""
-    source = parameters_source()
-    if source != State.listed and source == State.seen and source[2]:
-        list_parameters()
+def check_parameters_source(script):
+    """List the parameters again if the script has been saved, or a different file chosen."""
+    state = get_state(script)
+    source = parameters_source(script)
+    if source != state.listed and source == state.seen and source[2]:
+        list_parameters(script)
         redraw()
-    State.seen = source
+    state.seen = source
 
 
-def check_for_adjustments():
-    """Run the script again if its parameters have been adjusted (or an adjustment was undone)."""
-    settings = bpy.context.scene.build123d_blender
-    if not State.path or settings.path != State.path or settings.listed_script != settings.script:
+def check_for_adjustments(script):
+    """Run a script again if its parameters have been adjusted (or an adjustment was undone)."""
+    state = get_state(script)
+    if not state.path or script.path != state.path or script.listed_script != script.script:
         return
-    values = parameters.get_adjusted(settings)
-    if values == State.values:
-        State.new_values = None
+    values = parameters.get_adjusted(script)
+    if values == state.values:
+        state.new_values = None
         return
     now = time.perf_counter()
-    if values != State.new_values:
-        State.new_values = values
-        State.new_values_time = now
-        State.notice = ""
-    if now - State.new_values_time < SETTLE_SECONDS:
+    if values != state.new_values:
+        state.new_values = values
+        state.new_values_time = now
+        state.notice = ""
+    if now - state.new_values_time < SETTLE_SECONDS:
         return
-    if bpy.context.scene.get(built_string) == describe_build(values):
+    if script.built == describe_build(state, values):
         # The parts already match, e.g. after an undo or a failed run. (Running the script now would lose the redo.)
-        if State.started is not None:
+        if State.running == script.uid:
             cancel_run()
-        State.values = values
-        State.message = ""
-        State.error = ""
+        state.values = values
+        state.message = ""
+        state.error = ""
         redraw()
         return
-    if in_edit_mode() and (State.worker_broken or State.path in State.blender_only):
-        State.message = "Parameters changed: leave Edit Mode to update"
+    if in_edit_mode() and runs_in_blender(state):
+        state.message = "Parameters changed: leave Edit Mode to update"
         return
-    start_run(State.path)
+    request_run(script)
 
 
 def redraw():
@@ -382,18 +418,31 @@ def window_context():
     return bpy.context.temp_override(window=windows[0])
 
 
+def describe_progress():
+    return State.running, list(State.queue), [(state.message, state.error) for state in State.scripts.values()]
+
+
 def update():
     """Do everything that needs doing regularly."""
-    before = (State.message, State.error, State.started)
+    before = describe_progress()
+    settings = bpy.context.scene.build123d_blender
+    if settings.script:
+        convert_old_settings(settings)
     now = time.perf_counter()
-    if now - State.last_file_check >= IDLE_SECONDS * 0.9:
+    check_files = now - State.last_file_check >= IDLE_SECONDS * 0.9
+    if check_files:
         State.last_file_check = now
-        check_parameters_source()
-        check_for_changes()
-    check_for_adjustments()
+    for script in settings.scripts:
+        if check_files:
+            check_parameters_source(script)
+        if script.uid not in State.queue:  # (a queued script will use the latest version of everything)
+            if check_files:
+                check_for_changes(script)
+            check_for_adjustments(script)
+    run_next()
     check_worker()
     show_result()
-    if State.started is not None or before != (State.message, State.error, State.started):
+    if State.running or before != describe_progress():
         redraw()
 
 
@@ -403,7 +452,7 @@ def on_timer():
             update()
     except Exception:  # (an uncaught exception would stop the timer)
         traceback.print_exc()
-    return ADJUST_SECONDS if State.started is None else BUSY_SECONDS
+    return BUSY_SECONDS if State.running or State.queue else ADJUST_SECONDS
 
 
 @bpy.app.handlers.persistent
@@ -413,53 +462,173 @@ def on_load(_):
 
 @bpy.app.handlers.persistent
 def on_undo(_):
-    State.listed = None  # (the list of parameters may have gone back to an older version of the script)
+    for state in State.scripts.values():
+        state.listed = None  # (the list of parameters may have gone back to an older version of the script)
 
 
-class Build123dSettings(bpy.types.PropertyGroup):
+def add_script(settings, filepath):
+    """Add a script to the list. The same file can be added more than once, to use different parameters."""
+    script = settings.scripts.add()
+    script.uid = uuid.uuid4().hex
+    script.script = filepath
+    settings.active = len(settings.scripts) - 1
+    return script
+
+
+def convert_old_settings(settings):
+    """Convert a scene from when there could only be one script."""
+    script = add_script(settings, settings.script)
+    script.listed_script = settings.listed_script
+    for old in settings.parameters:
+        item = script.parameters.add()
+        for field in parameters.saved_fields:
+            setattr(item, field, getattr(old, field))
+    for obj in bpy.context.scene.objects:
+        if functions.is_generated(obj) and obj.data.get(functions.script_string) == script.path:
+            obj.data[functions.script_string] = script.uid
+    settings.script = ""
+    settings.parameters.clear()
+
+
+def on_file_chosen(self, context):
+    """Name a script after its file."""
+    name = os.path.splitext(bpy.path.basename(self.script))[0]
+    others = {script.name for script in self.id_data.build123d_blender.scripts if script.uid != self.uid}
+    names = [name] + [f"{name} {i}" for i in range(2, len(others) + 2)]
+    self.name = next(name for name in names if name not in others)
+
+
+class Build123dScript(bpy.types.PropertyGroup):
+    # (name is already a property of every PropertyGroup)
     script: bpy.props.StringProperty(
-        name="Script", description="The build123d script to run", subtype="FILE_PATH")
-    reload_on_save: bpy.props.BoolProperty(
-        name="Reload on save", description="After pressing Run, run the script again whenever it is saved",
-        default=True)
+        name="File", description="The build123d script to run", subtype="FILE_PATH", update=on_file_chosen)
+    uid: bpy.props.StringProperty(description="Identifies this script's parts, even if its file is moved")
     parameters: bpy.props.CollectionProperty(type=parameters.Build123dParameter)
-    listed_script: bpy.props.StringProperty(description="The script that the parameters are from")
-    other_scripts: bpy.props.StringProperty(
-        description="The adjusted parameters of other scripts that have been used in this scene, as JSON")
+    listed_script: bpy.props.StringProperty(description="The file that the parameters are from")
+    built: bpy.props.StringProperty(description="What the script's parts were made from")
 
     @property
     def path(self):
         return os.path.normpath(bpy.path.abspath(self.script)) if self.script else ""
 
 
-class BUILD123D_OT_run(bpy.types.Operator):
-    """Run the script and show its parts"""
-    bl_idname = "build123d.run"
-    bl_label = "Run"
+class Build123dSettings(bpy.types.PropertyGroup):
+    scripts: bpy.props.CollectionProperty(type=Build123dScript)
+    active: bpy.props.IntProperty(name="Script", description="Select a script to show its parameters")
+    reload_on_save: bpy.props.BoolProperty(
+        name="Reload on save", description="Once a script has been run, run it again whenever it is saved",
+        default=True)
+
+    # From when there could only be one script. See convert_old_settings().
+    script: bpy.props.StringProperty()
+    parameters: bpy.props.CollectionProperty(type=parameters.Build123dParameter)
+    listed_script: bpy.props.StringProperty()
+
+    @property
+    def active_script(self):
+        return self.scripts[self.active] if 0 <= self.active < len(self.scripts) else None
+
+
+class BUILD123D_OT_add_script(bpy.types.Operator):
+    """Choose one or more build123d scripts to add to this scene, and run them"""
+    bl_idname = "build123d.add_script"
+    bl_label = "Add Script"
+    bl_options = {"UNDO"}
+
+    filepath: bpy.props.StringProperty(subtype="FILE_PATH")
+    directory: bpy.props.StringProperty(subtype="DIR_PATH")
+    files: bpy.props.CollectionProperty(type=bpy.types.OperatorFileListElement)
+    filter_glob: bpy.props.StringProperty(default="*.py", options={"HIDDEN"})
 
     @classmethod
     def poll(cls, context):
-        return context.mode == "OBJECT" and bool(context.scene.build123d_blender.script)
+        return context.mode == "OBJECT"
+
+    def invoke(self, context, event):
+        context.window_manager.fileselect_add(self)
+        return {"RUNNING_MODAL"}
 
     def execute(self, context):
-        path = context.scene.build123d_blender.path
-        if not os.path.isfile(path):
-            self.report({"ERROR"}, f"Script not found: {path}")
+        paths = [os.path.join(self.directory, file.name) for file in self.files if file.name] or [self.filepath]
+        paths = [path for path in paths if os.path.isfile(path)]
+        if not paths:
+            self.report({"ERROR"}, "No script was chosen")
             return {"CANCELLED"}
-        State.blender_only.discard(path)  # (it may have been edited since)
-        start_run(path)
+        for path in paths:
+            if context.preferences.filepaths.use_relative_paths and bpy.data.filepath:
+                with contextlib.suppress(ValueError):  # e.g. different drives on Windows
+                    path = bpy.path.relpath(path)
+            request_run(add_script(context.scene.build123d_blender, path))
         redraw()
         return {"FINISHED"}
 
 
+class BUILD123D_OT_remove_script(bpy.types.Operator):
+    """Remove the selected script from the list and delete its parts. The script's file isn't deleted"""
+    bl_idname = "build123d.remove_script"
+    bl_label = "Remove Script"
+    bl_options = {"UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT" and context.scene.build123d_blender.active_script is not None
+
+    def execute(self, context):
+        settings = context.scene.build123d_blender
+        script = settings.active_script
+        if State.running == script.uid:
+            cancel_run()
+        for obj in functions.get_objects(script):
+            bpy.data.objects.remove(obj, do_unlink=True)
+        settings.scripts.remove(settings.active)
+        settings.active = max(0, min(settings.active, len(settings.scripts) - 1))
+        redraw()
+        return {"FINISHED"}
+
+
+class BUILD123D_OT_run(bpy.types.Operator):
+    bl_idname = "build123d.run"
+    bl_label = "Run"
+
+    all: bpy.props.BoolProperty(options={"SKIP_SAVE"})
+
+    @classmethod
+    def description(cls, context, properties):
+        return "Run every script in the list" if properties.all else "Run the selected script and show its parts"
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT" and context.scene.build123d_blender.active_script is not None
+
+    def execute(self, context):
+        settings = context.scene.build123d_blender
+        missing = []
+        for script in settings.scripts if self.all else [settings.active_script]:
+            if os.path.isfile(script.path):
+                get_state(script).needs_blender = False  # (it may have been edited since)
+                request_run(script)
+            else:
+                missing.append(script.path or script.name)
+        if missing:
+            self.report({"ERROR"}, f"Script not found: {', '.join(missing)}")
+        redraw()
+        return {"CANCELLED"} if missing and not State.queue else {"FINISHED"}
+
+
 class BUILD123D_OT_cancel(bpy.types.Operator):
-    """Stop the script that is running"""
+    """Stop the selected script"""
     bl_idname = "build123d.cancel"
     bl_label = "Cancel"
 
     def execute(self, context):
-        cancel_run()
-        State.message = "Cancelled"
+        script = context.scene.build123d_blender.active_script
+        if not script:
+            return {"CANCELLED"}
+        if State.running == script.uid:
+            cancel_run()
+        elif script.uid in State.queue:
+            State.queue.remove(script.uid)
+        get_state(script).message = "Cancelled"
         redraw()
         return {"FINISHED"}
 
@@ -472,15 +641,33 @@ Undo doesn't change the file back"""
     bl_options = {"INTERNAL", "UNDO"}
 
     def execute(self, context):
-        name = os.path.basename(context.scene.build123d_blender.path)
+        script = context.scene.build123d_blender.active_script
+        if not script:
+            return {"CANCELLED"}
+        name = os.path.basename(script.path)
         try:
-            count = save_adjustments()
+            count = save_adjustments(script)
         except (OSError, SyntaxError, ValueError) as error:
             self.report({"ERROR"}, f"Could not save to {name}: {error}")
             return {"CANCELLED"}
         self.report({"INFO"}, f"Saved {count} value{'' if count == 1 else 's'} to {name}")
         redraw()
         return {"FINISHED"}
+
+
+class BUILD123D_UL_scripts(bpy.types.UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_property, index=0, flt_flag=0):
+        state = State.scripts.get(item.uid) or ScriptState()  # (Blender's data can't be changed while drawing)
+        row = layout.row(align=True)
+        if State.running == item.uid:
+            row.label(text="", icon="PLAY")
+        elif item.uid in State.queue:
+            row.label(text="", icon="TIME")
+        else:
+            row.label(text="", icon="ERROR" if state.error else "CHECKMARK" if state.message else "FILE_SCRIPT")
+        row.prop(item, "name", text="", emboss=False)
+        if any(parameter.is_adjusted for parameter in item.parameters):
+            row.label(text="", icon="GREASEPENCIL")
 
 
 class BUILD123D_PT_panel(bpy.types.Panel):
@@ -493,33 +680,49 @@ class BUILD123D_PT_panel(bpy.types.Panel):
     def draw(self, context):
         settings = context.scene.build123d_blender
         layout = self.layout
-        layout.prop(settings, "script", text="")
-        if State.started is None:
-            layout.operator("build123d.run", icon="PLAY")
-        else:
-            seconds = time.perf_counter() - State.started
+        script = settings.active_script
+        if not script:
+            layout.operator("build123d.add_script", icon="ADD")
+            return
+        row = layout.row()
+        row.template_list("BUILD123D_UL_scripts", "", settings, "scripts", settings, "active", rows=3)
+        column = row.column(align=True)
+        column.operator("build123d.add_script", text="", icon="ADD")
+        column.operator("build123d.remove_script", text="", icon="REMOVE")
+        layout.prop(script, "script", text="")
+        row = layout.row()
+        if State.running == script.uid:
             loading = State.worker and not State.worker.ready
-            row = layout.row()
+            seconds = time.perf_counter() - State.started
             row.progress(text=f"{'Loading build123d' if loading else 'Building'}... {seconds:.0f} s",
                          factor=(seconds * 0.7) % 1, type="RING")
             row.operator("build123d.cancel", text="", icon="X")
+        elif script.uid in State.queue:
+            row.label(text="Waiting...", icon="TIME")
+            row.operator("build123d.cancel", text="", icon="X")
+        else:
+            row.operator("build123d.run", icon="PLAY")
+            if len(settings.scripts) > 1:
+                row.operator("build123d.run", text="Run All").all = True
         layout.prop(settings, "reload_on_save")
-        current = State.path and State.path == settings.path
-        if current and State.error:
+        state = State.scripts.get(script.uid) or ScriptState()
+        current = state.path and state.path == script.path
+        if current and state.error:
             box = layout.box()
             box.alert = True
             width = max(20, int(context.region.width / (context.preferences.system.ui_scale or 1) / 7))
-            text = State.error.replace("\n", " ")
+            text = state.error.replace("\n", " ")
             lines = [text[i:i + width] for i in range(0, min(len(text), width * 8), width)]
             for i, line in enumerate(lines):
                 box.label(text=line, icon="ERROR" if i == 0 else "BLANK1")
-        elif current and State.message:
-            layout.label(text=State.message, icon="INFO")
-        parameters.draw(layout, settings, State.notice)
+        elif current and state.message:
+            layout.label(text=state.message, icon="INFO")
+        parameters.draw(layout, script, state.notice)
 
 
-classes = (*parameters.classes, Build123dSettings, BUILD123D_OT_run, BUILD123D_OT_cancel, BUILD123D_OT_save_parameters,
-           BUILD123D_PT_panel)
+classes = (*parameters.classes, Build123dScript, Build123dSettings, BUILD123D_OT_add_script,
+           BUILD123D_OT_remove_script, BUILD123D_OT_run, BUILD123D_OT_cancel, BUILD123D_OT_save_parameters,
+           BUILD123D_UL_scripts, BUILD123D_PT_panel)
 
 
 def register():
