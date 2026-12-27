@@ -621,6 +621,32 @@ class BUILD123D_OT_remove_script(bpy.types.Operator):
         return {"FINISHED"}
 
 
+class BUILD123D_OT_select_parts(bpy.types.Operator):
+    """Select all of the selected script's parts in the 3D viewport, and nothing else"""
+    bl_idname = "build123d.select_parts"
+    bl_label = "Select Parts"
+    bl_options = {"UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "OBJECT" and context.scene.build123d_blender.active_script is not None
+
+    def execute(self, context):
+        script = context.scene.build123d_blender.active_script
+        parts = [obj for obj in functions.get_objects(script) if obj.visible_get() and not obj.hide_select]
+        if not parts:
+            self.report({"WARNING"}, f"{script.name} has no parts that can be selected. "
+                                     "They may be hidden, or the script may not have been run")
+            return {"CANCELLED"}
+        for obj in list(context.view_layer.objects.selected):
+            obj.select_set(False)
+        for obj in parts:
+            obj.select_set(True)
+        if context.view_layer.objects.active not in parts:
+            context.view_layer.objects.active = parts[0]
+        return {"FINISHED"}
+
+
 class BUILD123D_OT_run(bpy.types.Operator):
     bl_idname = "build123d.run"
     bl_label = "Run"
@@ -724,6 +750,8 @@ class BUILD123D_PT_panel(bpy.types.Panel):
         column = row.column(align=True)
         column.operator("build123d.add_script", text="", icon="ADD")
         column.operator("build123d.remove_script", text="", icon="REMOVE")
+        column.separator()
+        column.operator("build123d.select_parts", text="", icon="RESTRICT_SELECT_OFF")
         layout.prop(script, "script", text="")
         row = layout.row()
         if State.running == script.uid:
@@ -756,8 +784,8 @@ class BUILD123D_PT_panel(bpy.types.Panel):
 
 
 classes = (*parameters.classes, Build123dScript, Build123dSettings, BUILD123D_OT_add_script,
-           BUILD123D_OT_remove_script, BUILD123D_OT_run, BUILD123D_OT_cancel, BUILD123D_OT_save_parameters,
-           BUILD123D_UL_scripts, BUILD123D_PT_panel)
+           BUILD123D_OT_remove_script, BUILD123D_OT_select_parts, BUILD123D_OT_run, BUILD123D_OT_cancel,
+           BUILD123D_OT_save_parameters, BUILD123D_UL_scripts, BUILD123D_PT_panel)
 
 
 def register():
