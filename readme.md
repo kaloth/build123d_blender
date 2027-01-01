@@ -8,6 +8,10 @@ A Blender add-on for designing parts in Python with [build123d](https://build123
 
 build123d is included, so there's nothing else to install.
 
+<p align="center"><img width="90%" alt="A motorbike in Blender's 3D viewport with three of its parts highlighted, beside the build123d panel listing three scripts and the parameters of the selected one" src="images/several-scripts.png" /></p>
+
+<p align="center"><i>Three scripts in one .blend file, each shown in its own colour, making parts to fit an imported model.</i></p>
+
 ## Install:
 
 - Download [build123d_blender-0.0.5.zip](https://github.com/timhutton/build123d_blender/releases/download/0.0.5/build123d_blender-0.0.5.zip)
@@ -44,6 +48,10 @@ Press + to add more scripts to the scene. Each has its own parts and parameters,
 - If two scripts have a part with the same name then the second one's object is called e.g. `lid (tray)`.
 - The same script can be added more than once, to show it with different parameters.
 - Pressing − removes a script from the list and deletes its parts from the scene. The script's file isn't deleted.
+
+<p align="center"><img width="90%" alt="The handlebar grips outlined in the 3D viewport, with their script selected in the panel" src="images/select-parts.png" /></p>
+
+<p align="center"><i>The arrow button has selected everything that the <code>handlebar_grips</code> script made.</i></p>
 
 ### Adjusting parameters:
 
@@ -183,3 +191,7 @@ It also avoids some limits of other ways to animate build123d, such as [bd_anima
 - You don't need an assembly that knows about every part.
 
 [blendquery](https://github.com/uki-dev/blendquery) is a similar add-on, but it has been archived.
+
+## Credits:
+
+The motorbike in the screenshots is the Mirandetta by [Ivan Miranda](https://ivanmiranda.com), with some parts redesigned using build123d. Its files aren't included here.
