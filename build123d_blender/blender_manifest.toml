@@ -16,7 +16,7 @@ license = [
 wheels = [
     ".wheels/anytree-2.13.0-py3-none-any.whl",
     ".wheels/asttokens-3.0.2-py3-none-any.whl",
-    ".wheels/bd_helpers-0.1.0-py3-none-any.whl",
+    ".wheels/bd_helpers-0.2.0-py3-none-any.whl",
     ".wheels/bd_materials-0.2.6-py3-none-any.whl",
     ".wheels/build123d-0.15.0-py3-none-any.whl",
     ".wheels/certifi-2026.11.20-py3-none-any.whl",

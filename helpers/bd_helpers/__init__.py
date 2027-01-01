@@ -9,13 +9,15 @@ They are for algebra mode: call them outside any "with BuildPart()" block.
 # SPDX-License-Identifier: MIT
 
 from copy import copy
+from importlib import import_module
 from math import cos, radians, sin
 
-from build123d import (Axis, Color, Face, GeomType, Location, Plane, Polyline, Pos, Rot, Shell, Solid,
-                       Vector, extrude, fillet, make_face, revolve)
+from build123d import (Align, Axis, Color, Cylinder, Face, GeomType, Location, Plane, Polyline, Pos, Rot, Shell,
+                       Solid, Vector, extrude, fillet, make_face, revolve)
 
-__all__ = ["diamonds", "finish", "missing_area", "side_profile", "soften", "turned", "turned_with_pattern"]
-__version__ = "0.1.0"
+__all__ = ["cut", "diamonds", "finish", "join", "missing_area", "rod", "side_profile", "soften", "turned",
+           "turned_with_pattern"]
+__version__ = "0.2.0"
 
 
 # ---- Building ---------------------------------------------------------------
@@ -99,6 +101,129 @@ def side_profile(points, y0, y1):
     low, high = sorted((y0, y1))
     face = make_face(Polyline(*points, close=True).edges())
     return Pos(0, high, 0) * extrude(Plane.XZ * face, high - low)
+
+
+def rod(start, end, diameter):
+    """Cylinder from one (x, y, z) point to another, such as a screw hole to cut()."""
+    start, end = Vector(start), Vector(end)
+    if (end - start).length < 1e-6:
+        raise ValueError("rod() needs two different points.")
+    return Plane(start, z_dir=end - start) * Cylinder(
+        diameter / 2, (end - start).length, align=(Align.CENTER, Align.CENTER, Align.MIN))
+
+
+# ---- Joining and cutting ----------------------------------------------------
+def join(part, *others, name="a piece"):
+    """Add other solids to a part, like part + other, but check that the result is right.
+
+    Joining sometimes gives a wrong shape without an error, such as when faces almost line up. If so
+    this tries again with the other solid moved by up to 0.04 mm, and says so.
+
+    name is what to call the other solids in messages. Raises ValueError if they can't be joined, or if
+    they don't end up as one solid because they don't touch.
+    """
+    for other in others:
+        part = _checked(part, other, _add, name)
+    return part
+
+
+def cut(part, *others, name="a piece"):
+    """Cut other solids from a part, like part - other, with the same checks as join().
+
+    Prints a message if one of them misses the part. Raises ValueError if it can't be cut, or if
+    nothing would be left.
+    """
+    for other in others:
+        part = _checked(part, other, _subtract, name)
+    return part
+
+
+def _add(part, other):
+    return part + other
+
+
+def _subtract(part, other):
+    return part - other
+
+
+def _solids(shape):
+    """Solids in the result of a boolean operation, which can be None or a list."""
+    return [] if shape is None else list(shape.solids())
+
+
+def _volume(shape):
+    return sum(solid.volume for solid in _solids(shape))
+
+
+def _adaptive_volume(shape):
+    """Volume from the CAD kernel's other method, which keeps going until it thinks it is close enough."""
+    total = 0.0
+    for solid in _solids(shape):
+        kernel = type(solid.wrapped).__module__.partition(".")[0]  # (its name depends on build123d's version)
+        properties = import_module(f"{kernel}.GProp").GProp_GProps()
+        import_module(f"{kernel}.BRepGProp").BRepGProp.VolumeProperties_s(solid.wrapped, properties, 1e-5)
+        total += properties.Mass()
+    return total
+
+
+def _mesh_volume(shape):
+    """Volume of a fine mesh of the shape. This is the slowest."""
+    total = 0.0
+    for solid in _solids(shape):
+        points, triangles = solid.tessellate(0.01, 0.1)
+        total += sum(points[a].dot(points[b].cross(points[c])) for a, b, c in triangles) / 6
+    return total
+
+
+def _adds_up(part, other, overlap, result, adding):
+    """Whether the volume of part + other, or part - other, is what it should be.
+
+    Each way of measuring a volume is noticeably wrong for some curved shapes, but not for the same
+    ones. So the result is good if it adds up with any of them. Volumes are never exact, so a change
+    of less than about 0.002% of the part can't be checked.
+    """
+    for measure in (_volume, _adaptive_volume, _mesh_volume):
+        before, common = measure(part), measure(overlap)
+        change = measure(other) - common if adding else -common
+        if abs(measure(result) - before - change) <= 0.05 * abs(change) + 2e-5 * before:
+            return True
+    return False
+
+
+def _checked(part, other, operation, name):
+    adding = operation is _add
+    if _volume(part) <= 0 or _volume(other) <= 0:
+        raise ValueError(f"Could not {'join' if adding else 'cut'} {name}: both shapes have to be solid.")
+    error, apart, nothing_left = None, False, False
+    for nudge in (0, 0.004, -0.006, 0.01, -0.015, 0.025):
+        moved = Pos(nudge, nudge * 0.7, -nudge * 0.9) * other if nudge else other
+        try:
+            # The overlap is worked out separately, so a mistake in either doesn't add up.
+            overlap, result = part & moved, operation(part, moved)
+            if not adding and not _solids(result):
+                nothing_left = True
+                continue
+            if not result.is_valid or not _adds_up(part, moved, overlap, result, adding):
+                continue
+            if not adding and not _solids(overlap):
+                print(f"{name}: nothing to cut, it misses the part")
+                return part
+            if adding and len(_solids(result)) != 1:
+                apart = True
+                continue
+        except Exception as problem:
+            error = problem
+            continue
+        if nudge:
+            print(f"{name}: moved by {Vector(nudge, nudge * 0.7, nudge * 0.9).length:.3f} mm to "
+                  f"{'join' if adding else 'cut'} cleanly")
+        return result
+    if apart:
+        raise ValueError(f"Could not join {name}: the result isn't one solid piece. Does it touch the part?")
+    if nothing_left:
+        raise ValueError(f"Could not cut {name}: there would be nothing left.")
+    raise ValueError(f"Could not {'join' if adding else 'cut'} {name}. Try nudging the last size you changed "
+                     "by 0.1, or change it back.") from error
 
 
 # ---- Finishing --------------------------------------------------------------

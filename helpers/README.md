@@ -35,6 +35,9 @@ knob = finish(_knob, "knob", "orange")
 | `turned_with_pattern(outline, pieces, count)` | The same, with raised pieces repeated `count` times round it. |
 | `diamonds(root, outside, start, end, around, rows, groove_width, groove_flat=0.4)` | Diamond grip pieces for `turned_with_pattern()`. |
 | `side_profile(points, y0, y1)` | A block drawn from the side as (x, z) points. |
+| `rod(start, end, diameter)` | A cylinder from one point to another, such as a screw hole. |
+| `join(part, *others, name="a piece")` | Like `part + other`, but checks the result. If it's wrong, it moves the other piece very slightly, tries again and prints a message. |
+| `cut(part, *others, name="a piece")` | Like `part - other`, with the same checks. |
 | `soften(edges, radius, name="edges")` | Rounds edges. If the radius won't fit, it uses a smaller one and prints a message. |
 | `finish(shape, label, color=None, position=None)` | Checks that a part is one valid solid, then names, colours and moves it. |
 | `missing_area(shape)` | The size of any hole in a part's mesh, which should be very close to 0. |
