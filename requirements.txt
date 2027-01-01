@@ -1,3 +1,3 @@
 build123d
 py_gearworks
-./helpers
+bd_helpers @ git+https://github.com/kaloth/bd_helpers@v0.2.0

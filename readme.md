@@ -47,7 +47,7 @@ The panel lists the numbers, on/off values and text that the script gives to its
 
 ## Helpers for your scripts:
 
-The add-on includes `bd_helpers`, a small optional library for build123d scripts: rounding that falls back to a smaller radius, joins and cuts that check their result, turned shapes with repeated patterns, and checks on the finished part. It doesn't use Blender, so the same scripts run outside it too, and scripts that import it still run in the background. See [helpers/](helpers/README.md).
+The add-on includes `bd_helpers`, a small optional library for build123d scripts: rounding that falls back to a smaller radius, joins and cuts that check their result, turned shapes with repeated patterns, and checks on the finished part. It doesn't use Blender, so the same scripts run outside it too, and scripts that import it still run in the background. See [bd_helpers](https://github.com/kaloth/bd_helpers).
 
 ## Examples:
 
