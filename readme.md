@@ -45,6 +45,10 @@ The panel lists the numbers, on/off values and text that the script gives to its
 - Headings like `# ---- Lid ----` split the list into sections. A comment on the same line as a value is shown when you hover over the icon beside it.
 - Values calculated from others (`depth = width / 2`) aren't listed, but follow the values they use. Variables that are set more than once, or that start with an underscore, aren't listed either.
 
+## Helpers for your scripts:
+
+The add-on includes `bd_helpers`, a small optional library for build123d scripts: rounding that falls back to a smaller radius, turned shapes with repeated patterns, and checks on the finished part. It doesn't use Blender, so the same scripts run outside it too, and scripts that import it still run in the background. See [helpers/](helpers/README.md).
+
 ## Examples:
 
 With the add-on installed, call `add_part_to_scene()` to add build123d parts to the Blender scene:
