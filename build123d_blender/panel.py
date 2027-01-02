@@ -630,8 +630,9 @@ class Build123dPreferences(bpy.types.AddonPreferences):
     bl_idname = __package__
 
     at_once: bpy.props.IntProperty(
-        name="Scripts to run at once", min=1, soft_max=8, max=32, default=DEFAULT_AT_ONCE,
-        description="More can be faster, but each one needs its own copy of build123d in memory. "
+        name="Parallel script limit", min=1, soft_max=8, max=32, default=DEFAULT_AT_ONCE,
+        description="How many scripts can run at once. More can be faster, but each one needs "
+                    "its own copy of build123d in memory. "
                     "Use 1 to run the scripts in order, e.g. if one uses a file that another makes")
 
     def draw(self, context):

@@ -43,7 +43,7 @@ Parts in global variables are shown, named after the variable. If any parts have
 
 Press + to add more scripts to the scene. Each has its own parts and parameters, and only the scripts that change are run again. Several scripts can run at once, and each one's parts appear when it finishes.
 
-- To change how many run at once, open the add-on in <b>Edit > Preferences > Add-ons</b>. More can be faster, but each one needs its own copy of build123d in memory (about 650 MB). Use 1 to run the scripts in the order of the list, for example if one reads a file that another writes.
+- To change how many run at once, set the <b>Parallel script limit</b> in the add-on's preferences (<b>Edit > Preferences > Add-ons</b>). More can be faster, but each one needs its own copy of build123d in memory (about 650 MB). Use 1 to run the scripts in the order of the list, for example if one reads a file that another writes.
 - Scripts that have to run inside Blender wait for the scripts that started before them, so they can use those scripts' parts.
 - Select a script in the list to see its parameters, or select one of its parts in the 3D viewport. The arrow button beside the list does the reverse: it selects all of the script's parts. Double-click it to rename it.
 - After opening a .blend file, press <b>Run</b> or <b>Run All</b> to start watching the scripts for changes. (Opening a file never runs a script by itself.)
