@@ -18,7 +18,7 @@
 """Runs build123d scripts and turns their parts into meshes.
 
 This is used in two ways: as a module inside Blender, and as the main program of
-the background process that worker.py starts. So it must not import bpy.
+the background processes that worker.py starts. So it must not import bpy.
 """
 
 import ast
@@ -339,7 +339,7 @@ def describe_error(path):
     return f"{where}{error_type.__name__}: {getattr(error, 'msg', None) or error}"
 
 
-# ---- The rest is only used in the background process. ----
+# ---- The rest is only used in the background processes. ----
 
 
 def write_message(stream, message):

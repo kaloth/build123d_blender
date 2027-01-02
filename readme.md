@@ -26,7 +26,7 @@ build123d is included, so there's nothing else to install.
 
 In the 3D viewport press N to open the sidebar, choose the <b>build123d</b> tab, press <b>Add Script</b> and pick a script. After that the script runs again whenever you save it, from any editor. Errors are shown in the panel.
 
-Scripts run in a background process, so you can keep using Blender while they do. Saving again or pressing the X stops the current run. (Scripts that import `bpy` or `build123d_blender` have to run inside Blender, so it freezes until they finish.)
+Scripts run in background processes, so you can keep using Blender while they do. Saving again or pressing the X stops the current run. (Scripts that import `bpy` or `build123d_blender` have to run inside Blender, so it freezes until they finish.)
 
 The script can be plain build123d, with no Blender code:
 
@@ -41,11 +41,13 @@ Parts in global variables are shown, named after the variable. If any parts have
 
 ### Using several scripts:
 
-Press + to add more scripts to the scene. Each has its own parts and parameters, and only the scripts that change are run again. They run one at a time.
+Press + to add more scripts to the scene. Each has its own parts and parameters, and only the scripts that change are run again. Several scripts can run at once, and each one's parts appear when it finishes.
 
+- To change how many run at once, open the add-on in <b>Edit > Preferences > Add-ons</b>. More can be faster, but each one needs its own copy of build123d in memory (about 650 MB). Use 1 to run the scripts in the order of the list, for example if one reads a file that another writes.
+- Scripts that have to run inside Blender wait for the scripts that started before them, so they can use those scripts' parts.
 - Select a script in the list to see its parameters, or select one of its parts in the 3D viewport. The arrow button beside the list does the reverse: it selects all of the script's parts. Double-click it to rename it.
 - After opening a .blend file, press <b>Run</b> or <b>Run All</b> to start watching the scripts for changes. (Opening a file never runs a script by itself.)
-- If two scripts have a part with the same name then the second one's object is called e.g. `lid (tray)`.
+- If two scripts have a part with the same name then one of the objects is called e.g. `lid (tray)`.
 - The same script can be added more than once, to show it with different parameters.
 - Pressing − removes a script from the list and deletes its parts from the scene. The script's file isn't deleted.
 

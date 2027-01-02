@@ -15,7 +15,7 @@
     You should have received a copy of the GNU General Public License
     along with build123d_blender. If not, see <http://www.gnu.org/licenses/>."""
 
-"""The Blender side of the background process that runs build123d scripts."""
+"""The Blender side of the background processes that run build123d scripts."""
 
 import os
 import queue
@@ -44,6 +44,7 @@ class Worker:
             # no console window, and let Blender have the processor first
             flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
         self.ready = False  # has it finished loading build123d?
+        self.last_used = 0  # when it last finished something
         self.messages = queue.Queue()
         self.process = subprocess.Popen(
             [find_python(), "-I", "-u", "-X", "utf8", runner.__file__],

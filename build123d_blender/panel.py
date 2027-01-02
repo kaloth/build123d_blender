@@ -20,8 +20,11 @@
 A scene has a list of scripts. Each has its own parts and its own parameters (see
 parameters.py). Adjusting a parameter runs its script again with the new value.
 
-Scripts normally run in a background process, one at a time, so that Blender can still be
-used. Scripts that import Blender modules have to run inside Blender instead.
+Scripts normally run in background processes, several at once, so that Blender can still be
+used. Scripts that import Blender modules have to run inside Blender instead, one at a time.
+
+Blender's data is only ever used from its main thread (by on_timer() and the operators), as
+bpy isn't thread-safe. So however many scripts are running, their parts are added in turn.
 """
 
 import contextlib
@@ -41,6 +44,11 @@ IDLE_SECONDS = 0.5  # how often to check for changed files
 BUSY_SECONDS = 0.1  # how often to check for results (and animate the progress ring)
 ADJUST_SECONDS = 0.2  # how often to check for adjusted parameters
 SETTLE_SECONDS = 0.4  # how long to wait after the last adjustment, as a value may still be being dragged
+SPARE_SECONDS = 120  # how long to keep more than one background process when they have nothing to do
+
+# How many scripts to run at once, unless the user chooses. (Each process needs its own copy of
+# build123d in memory, and build123d can use several processors for one script.)
+DEFAULT_AT_ONCE = max(1, min(4, (os.cpu_count() or 1) // 2))
 
 
 class ScriptState:
@@ -65,20 +73,36 @@ class ScriptState:
         self.notice = ""  # about the parameters
 
 
+class Run:
+    """One run of a script, from when it leaves the queue until its parts are shown."""
+
+    def __init__(self):
+        self.started = time.perf_counter()
+        self.worker = None  # the background process that is running it
+        self.result = None  # its finished result, waiting to be shown
+
+    @property
+    def is_building(self):
+        return self.result is None
+
+    @property
+    def needs_blender(self):
+        """Is it waiting for its turn to run inside Blender?"""
+        return self.result is not None and bool(self.result.get("needs_blender"))
+
+
 class State:
     """What is going on. Not saved in the .blend file."""
 
     scripts = {}  # uid of a script -> ScriptState
     queue = []  # uids of the scripts that are waiting to run
-    running = None  # uid of the script that is running
-    started = 0  # when it started
-    sent = False  # has it been sent to the worker?
-    result = None  # its finished result, waiting to be shown
+    runs = {}  # uid of a script that is running -> Run, in the order that they started
     last_file_check = 0
     selected = "unknown"  # session_uid of the object that was last seen selected, or None
     last_click = None  # identifies the last time that an object was clicked on
-    worker = None
-    worker_broken = False  # the background process doesn't work here, so don't use it
+    workers = []  # the background processes
+    worker_limit = None  # the most that could be started here, if some failed to
+    workers_broken = False  # background processes don't work here, so don't use them
 
 
 def get_state(script):
@@ -87,42 +111,65 @@ def get_state(script):
 
 def reset_state():
     State.queue = []
-    if State.running:
-        cancel_run()
+    for run in State.runs.values():
+        if run.worker:
+            stop_worker(run.worker)
+    State.runs = {}
     State.scripts = {}
     State.selected = "unknown"
 
 
-def stop_worker():
-    if State.worker:
-        State.worker.kill()
-        State.worker = None
+def stop_worker(worker):
+    worker.kill()
+    State.workers.remove(worker)
 
 
 def start_worker():
     try:
-        State.worker = Worker()
-    except OSError:
+        State.workers.append(Worker())
+    except OSError as error:
         traceback.print_exc()
-        State.worker_broken = True
+        worker_failed(error)
+
+
+def worker_failed(reason):
+    """Manage without a background process that couldn't be started."""
+    if State.workers:  # e.g. there isn't enough memory for another one
+        State.worker_limit = len(State.workers)
+        print(f"build123d_blender: a background process failed to start ({reason}). "
+              f"Only {State.worker_limit} will be used.")
+        return
+    print(f"build123d_blender: background process failed to start ({reason}). "
+          "Scripts will run inside Blender instead.")
+    State.workers_broken = True
+    for run in State.runs.values():
+        if run.is_building:
+            run.result = {"needs_blender": True}
 
 
 def runs_in_blender(state):
-    return State.worker_broken or state.needs_blender
+    return State.workers_broken or state.needs_blender
+
+
+def get_at_once():
+    """Return how many scripts can run at once."""
+    addon = bpy.context.preferences.addons.get(__package__)
+    at_once = addon.preferences.at_once if addon and addon.preferences else DEFAULT_AT_ONCE
+    return min(at_once, State.worker_limit or at_once)
 
 
 def request_run(script):
-    """Run a script as soon as the others have finished. If it is running already then start it again."""
-    if State.running == script.uid:
-        cancel_run()
+    """Run a script as soon as possible. If it is running already then start it again."""
+    if script.uid in State.runs:
+        cancel_run(script.uid)
         State.queue.insert(0, script.uid)
     elif script.uid not in State.queue:
         State.queue.append(script.uid)
 
 
 def run_next():
-    """Start the next script in the queue, if nothing is running."""
-    while State.queue and not State.running:
+    """Start as many of the scripts in the queue as we can."""
+    while State.queue and sum(run.is_building for run in State.runs.values()) < get_at_once():
         script = functions.get_script(State.queue.pop(0))
         if script:  # (it may have been removed)
             start_run(script)
@@ -143,31 +190,24 @@ def start_run(script):
     state.new_values = None
     state.message = ""
     state.error = ""
-    State.running = script.uid
-    State.started = time.perf_counter()
-    State.sent = False
-    if not State.worker and not runs_in_blender(state):
-        start_worker()
+    run = State.runs[script.uid] = Run()
     if runs_in_blender(state):
-        run_in_blender(script)
+        run.result = {"needs_blender": True}  # (show_results() will run it)
 
 
-def cancel_run():
-    State.running = None
-    State.result = None
-    if State.sent:  # the only way to interrupt a script is to stop its process
-        State.sent = False
-        stop_worker()
-        start_worker()  # (get the next one ready)
+def cancel_run(uid):
+    run = State.runs.pop(uid)
+    if run.worker:  # the only way to interrupt a script is to stop its process
+        stop_worker(run.worker)
+        if not State.workers:
+            start_worker()  # (get the next one ready)
 
 
-def finish_run(message="", error=""):
-    state = State.scripts[State.running]
+def finish_run(uid, message="", error=""):
+    state = State.scripts[uid]
     state.message = message
     state.error = error
-    State.running = None
-    State.sent = False
-    State.result = None
+    del State.runs[uid]
 
 
 def remember_stamps(state, local_stamps):
@@ -194,7 +234,8 @@ def show_parts(script, parts):
     state = get_state(script)
     script.built = describe_build(state, state.values)
     count = len(current)
-    finish_run(f"{count} part{'' if count == 1 else 's'} in {time.perf_counter() - State.started:.1f} s"
+    seconds = time.perf_counter() - State.runs[script.uid].started
+    finish_run(script.uid, f"{count} part{'' if count == 1 else 's'} in {seconds:.1f} s"
                if count else "No parts found in the script")
 
 
@@ -202,6 +243,8 @@ def run_in_blender(script):
     """Run a script inside Blender, which can't be used until it has finished."""
     state = get_state(script)
     uid = script.uid
+    run = State.runs[uid]
+    run.started = time.perf_counter()
     local_stamps = {}
     windows = bpy.context.window_manager.windows
     for window in windows:
@@ -217,8 +260,8 @@ def run_in_blender(script):
             show_parts(script, [] if functions.objects_added else find_parts(namespace))
     except (Exception, SystemExit):
         traceback.print_exc()
-        if State.running:  # (not if the script opened another file)
-            finish_run(error=describe_error(state.path))
+        if State.runs.get(uid) is run:  # (not if the script opened another file)
+            finish_run(uid, error=describe_error(state.path))
     finally:
         for window in windows:
             window.cursor_modal_restore()
@@ -237,68 +280,85 @@ def in_edit_mode():
     return any(obj.mode == "EDIT" for obj in bpy.context.scene.objects)
 
 
-def show_result():
-    """Show the result of a background run, if there is one and now is a good time."""
-    result = State.result
-    if result is None:
-        return
-    script = functions.get_script(State.running)
-    if not script:  # it has been removed from the list
-        State.running = None
-        State.result = None
-        return
-    state = get_state(script)
-    if "error" in result:
-        remember_stamps(state, result["stamps"])
-        finish_run(error=result["error"])
-        return
-    if in_edit_mode():
-        state.message = "Finished: leave Edit Mode to update"
-        return
-    if result.get("needs_blender"):
-        state.needs_blender = True
-        run_in_blender(script)
-        return
-    remember_stamps(state, result["stamps"])
-    try:
-        with functions.adding_parts_from(script.uid):
-            show_parts(script, [PartMesh(*part) for part in result["parts"]])
-    except Exception as error:
-        traceback.print_exc()
-        finish_run(error=str(error))
-    push_undo()
+def show_results():
+    """Show the results of the runs that have finished, if now is a good time."""
+    for uid, run in list(State.runs.items()):
+        if run.is_building:
+            continue
+        script = functions.get_script(uid)
+        if not script:  # it has been removed from the list
+            del State.runs[uid]
+            continue
+        state = get_state(script)
+        if "error" in run.result:
+            remember_stamps(state, run.result["stamps"])
+            finish_run(uid, error=run.result["error"])
+        elif in_edit_mode():
+            state.message = "Finished: leave Edit Mode to update"
+        elif run.needs_blender:
+            state.needs_blender = True
+            # It may use the parts made by the scripts above it, so let those that started earlier finish.
+            if next(iter(State.runs)) == uid:
+                run_in_blender(script)
+                return  # (that may have taken a while, or changed anything, so look at the others next time)
+        else:
+            remember_stamps(state, run.result["stamps"])
+            try:
+                with functions.adding_parts_from(uid):
+                    show_parts(script, [PartMesh(*part) for part in run.result["parts"]])
+            except Exception as error:
+                traceback.print_exc()
+                finish_run(uid, error=str(error))
+            push_undo()
 
 
-def check_worker():
-    """Deal with messages from the background process."""
-    worker = State.worker
-    if not worker:
-        return
-    for kind, value in worker.poll():
-        if kind == "output":
-            print(value, end="")
-        elif kind == "ready":
-            worker.ready = True
-        elif kind == "result":
-            State.sent = False  # (it isn't running any more, so cancelling needn't stop it)
-            State.result = value
-        elif kind == "exit":
-            State.worker = None
-            if not worker.ready:
-                print(f"build123d_blender: background process failed to start (code {value}). "
-                      "Scripts will run inside Blender instead.")
-                State.worker_broken = True
-                script = functions.get_script(State.running)
-                State.running = None
-                if script:
-                    start_run(script)
-            elif State.sent:
-                finish_run(error=f"The script crashed build123d (code {value})")
-            return
-    if worker.ready and State.running and not State.sent and State.result is None:
-        state = State.scripts[State.running]
-        State.sent = True
+def find_run(worker):
+    """Return the uid of the script that a background process is running, and its Run."""
+    return next(((uid, run) for uid, run in State.runs.items() if run.worker is worker), (None, None))
+
+
+def check_workers():
+    """Deal with messages from the background processes."""
+    for worker in list(State.workers):
+        for kind, value in worker.poll():
+            uid, run = find_run(worker)
+            if kind == "output":
+                print(value, end="")
+            elif kind == "ready":
+                worker.ready = True
+                worker.last_used = time.perf_counter()
+            elif kind == "result":
+                worker.last_used = time.perf_counter()
+                if run:
+                    run.worker = None  # (so cancelling the run needn't stop the process)
+                    run.result = value
+            elif kind == "exit":
+                State.workers.remove(worker)
+                if not worker.ready:
+                    worker_failed(f"code {value}")
+                elif run:
+                    finish_run(uid, error=f"The script crashed build123d (code {value})")
+
+
+def send_to_workers():
+    """Give the runs that haven't been sent yet to background processes, starting more if needed."""
+    unsent = [(uid, run) for uid, run in State.runs.items() if run.is_building and not run.worker]
+    busy = [run.worker for run in State.runs.values() if run.worker]
+    idle = [worker for worker in State.workers if worker.ready and worker not in busy]
+    # (runs aren't tied to a process that is still loading, as another may become free first)
+    for (uid, run), worker in zip(unsent, idle):
+        state = State.scripts[uid]
+        run.worker = worker
+        run.started = time.perf_counter()
         worker.send((state.path, state.values))
+    loading = sum(not worker.ready for worker in State.workers)
+    for _ in range(len(unsent) - len(idle) - loading):
+        if len(State.workers) < get_at_once() and not State.workers_broken:
+            start_worker()
+    # Spare processes use a lot of memory, so only keep one of them.
+    for worker in idle[len(unsent):]:
+        if len(State.workers) > 1 and time.perf_counter() - worker.last_used > SPARE_SECONDS:
+            stop_worker(worker)
 
 
 def check_for_changes(script):
@@ -391,8 +451,8 @@ def check_for_adjustments(script):
         return
     if script.built == describe_build(state, values):
         # The parts already match, e.g. after an undo or a failed run. (Running the script now would lose the redo.)
-        if State.running == script.uid:
-            cancel_run()
+        if script.uid in State.runs:
+            cancel_run(script.uid)
         state.values = values
         state.message = ""
         state.error = ""
@@ -447,7 +507,8 @@ def window_context():
 
 
 def describe_progress():
-    return State.running, list(State.queue), [(state.message, state.error) for state in State.scripts.values()]
+    runs = [(uid, run.worker, run.is_building) for uid, run in State.runs.items()]
+    return runs, list(State.queue), [(state.message, state.error) for state in State.scripts.values()]
 
 
 def update():
@@ -468,10 +529,11 @@ def update():
             if check_files:
                 check_for_changes(script)
             check_for_adjustments(script)
+    check_workers()
+    show_results()
     run_next()
-    check_worker()
-    show_result()
-    if State.running or before != describe_progress():
+    send_to_workers()
+    if State.runs or before != describe_progress():
         redraw()
 
 
@@ -481,7 +543,7 @@ def on_timer():
             update()
     except Exception:  # (an uncaught exception would stop the timer)
         traceback.print_exc()
-    return BUSY_SECONDS if State.running or State.queue else ADJUST_SECONDS
+    return BUSY_SECONDS if State.runs or State.queue else ADJUST_SECONDS
 
 
 @bpy.app.handlers.persistent
@@ -564,6 +626,18 @@ class Build123dSettings(bpy.types.PropertyGroup):
         return self.scripts[self.active] if 0 <= self.active < len(self.scripts) else None
 
 
+class Build123dPreferences(bpy.types.AddonPreferences):
+    bl_idname = __package__
+
+    at_once: bpy.props.IntProperty(
+        name="Scripts to run at once", min=1, soft_max=8, max=32, default=DEFAULT_AT_ONCE,
+        description="More can be faster, but each one needs its own copy of build123d in memory. "
+                    "Use 1 to run the scripts in order, e.g. if one uses a file that another makes")
+
+    def draw(self, context):
+        self.layout.prop(self, "at_once")
+
+
 class BUILD123D_OT_add_script(bpy.types.Operator):
     """Choose one or more build123d scripts to add to this scene, and run them"""
     bl_idname = "build123d.add_script"
@@ -611,8 +685,8 @@ class BUILD123D_OT_remove_script(bpy.types.Operator):
     def execute(self, context):
         settings = context.scene.build123d_blender
         script = settings.active_script
-        if State.running == script.uid:
-            cancel_run()
+        if script.uid in State.runs:
+            cancel_run(script.uid)
         for obj in functions.get_objects(script):
             bpy.data.objects.remove(obj, do_unlink=True)
         settings.scripts.remove(settings.active)
@@ -685,8 +759,8 @@ class BUILD123D_OT_cancel(bpy.types.Operator):
         script = context.scene.build123d_blender.active_script
         if not script:
             return {"CANCELLED"}
-        if State.running == script.uid:
-            cancel_run()
+        if script.uid in State.runs:
+            cancel_run(script.uid)
         elif script.uid in State.queue:
             State.queue.remove(script.uid)
         get_state(script).message = "Cancelled"
@@ -720,9 +794,10 @@ class BUILD123D_UL_scripts(bpy.types.UIList):
     def draw_item(self, context, layout, data, item, icon, active_data, active_property, index=0, flt_flag=0):
         state = State.scripts.get(item.uid) or ScriptState()  # (Blender's data can't be changed while drawing)
         row = layout.row(align=True)
-        if State.running == item.uid:
+        run = State.runs.get(item.uid)
+        if run and not run.needs_blender:
             row.label(text="", icon="PLAY")
-        elif item.uid in State.queue:
+        elif run or item.uid in State.queue:
             row.label(text="", icon="TIME")
         else:
             row.label(text="", icon="ERROR" if state.error else "CHECKMARK" if state.message else "FILE_SCRIPT")
@@ -754,13 +829,14 @@ class BUILD123D_PT_panel(bpy.types.Panel):
         column.operator("build123d.select_parts", text="", icon="RESTRICT_SELECT_OFF")
         layout.prop(script, "script", text="")
         row = layout.row()
-        if State.running == script.uid:
-            loading = State.worker and not State.worker.ready
-            seconds = time.perf_counter() - State.started
+        run = State.runs.get(script.uid)
+        if run and not run.needs_blender:
+            loading = run.is_building and not run.worker
+            seconds = time.perf_counter() - run.started
             row.progress(text=f"{'Loading build123d' if loading else 'Building'}... {seconds:.0f} s",
                          factor=(seconds * 0.7) % 1, type="RING")
             row.operator("build123d.cancel", text="", icon="X")
-        elif script.uid in State.queue:
+        elif run or script.uid in State.queue:
             row.label(text="Waiting...", icon="TIME")
             row.operator("build123d.cancel", text="", icon="X")
         else:
@@ -783,13 +859,14 @@ class BUILD123D_PT_panel(bpy.types.Panel):
         parameters.draw(layout, script, state.notice)
 
 
-classes = (*parameters.classes, Build123dScript, Build123dSettings, BUILD123D_OT_add_script,
-           BUILD123D_OT_remove_script, BUILD123D_OT_select_parts, BUILD123D_OT_run, BUILD123D_OT_cancel,
+classes = (*parameters.classes, Build123dScript, Build123dSettings, Build123dPreferences,
+           BUILD123D_OT_add_script, BUILD123D_OT_remove_script, BUILD123D_OT_select_parts, BUILD123D_OT_run, BUILD123D_OT_cancel,
            BUILD123D_OT_save_parameters, BUILD123D_UL_scripts, BUILD123D_PT_panel)
 
 
 def register():
-    State.worker_broken = False
+    State.workers_broken = False
+    State.worker_limit = None
     for cls in classes:
         bpy.utils.register_class(cls)
     bpy.types.Scene.build123d_blender = bpy.props.PointerProperty(type=Build123dSettings)
@@ -809,4 +886,5 @@ def unregister():
     for cls in reversed(classes):
         bpy.utils.unregister_class(cls)
     reset_state()
-    stop_worker()
+    for worker in list(State.workers):
+        stop_worker(worker)
